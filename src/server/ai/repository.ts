@@ -1,6 +1,6 @@
 import "server-only";
 
-import { and, desc, eq, gte, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, gt, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
 
 import { AiGenerationError, type AiCreativeMemory, type AiIdeaSuggestion, type AiRunStore, type AiVerificationStatus } from "@/features/ai-content/types";
 import { selectVariedEvidence } from "@/features/ai-content/evidence-selection";
@@ -30,14 +30,35 @@ export type AiSuggestionView = Readonly<{
   verificationStatus: AiVerificationStatus;
 }>;
 
+// A text reservation outlives the worker until a measured receipt replaces it.
+// Image generation retains its original lease and completion policy.
+const runs = aiGenerationRuns;
+const failedReservation = sql<number>`case when ${runs.kind} = 'image' then 0 else ${runs.reservedCostMicrousd} end`;
+
+function committedUsage(ownerId: string, now: Date) {
+  const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
+  return {
+    total: sql<number>`coalesce(sum(case
+      when ${runs.kind} <> 'image' then coalesce(${runs.estimatedCostMicrousd}, ${runs.reservedCostMicrousd})
+      when ${runs.status} = 'running' and ${runs.leaseExpiresAt} > ${now} then ${runs.reservedCostMicrousd}
+      when ${runs.status} = 'succeeded' then ${runs.estimatedCostMicrousd}
+      else 0 end), 0)::bigint`,
+    where: and(eq(runs.ownerId, ownerId), or(
+      gte(runs.startedAt, monthStart),
+      and(ne(runs.kind, "image"), isNull(runs.estimatedCostMicrousd), gt(runs.reservedCostMicrousd, 0)),
+    )),
+  };
+}
+
 export class PostgresAiRunStore implements AiRunStore {
   async begin(input: Parameters<AiRunStore["begin"]>[0]) {
     return withDatabaseTransaction(async (tx) => {
+      await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`ai-generation:${input.ownerId}`}))`);
       const now = new Date();
       await tx.update(aiGenerationRuns).set({
         errorCode: "lease_expired",
         finishedAt: now,
-        reservedCostMicrousd: 0,
+        reservedCostMicrousd: failedReservation,
         status: "failed",
         updatedAt: now,
       }).where(and(
@@ -45,7 +66,6 @@ export class PostgresAiRunStore implements AiRunStore {
         eq(aiGenerationRuns.status, "running"),
         sql`${aiGenerationRuns.leaseExpiresAt} <= ${now}`,
       ));
-      await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${`ai-generation:${input.ownerId}`}))`);
       const existing = await tx.select({ fingerprint: aiGenerationRuns.requestFingerprint, id: aiGenerationRuns.id })
         .from(aiGenerationRuns)
         .where(and(eq(aiGenerationRuns.ownerId, input.ownerId), eq(aiGenerationRuns.idempotencyKey, input.idempotencyKey)))
@@ -57,10 +77,8 @@ export class PostgresAiRunStore implements AiRunStore {
       const active = await tx.select({ id: aiGenerationRuns.id }).from(aiGenerationRuns)
         .where(and(eq(aiGenerationRuns.ownerId, input.ownerId), eq(aiGenerationRuns.status, "running"))).limit(1);
       if (active[0]) throw new AiGenerationError("already_running", "Another AI generation request is already running.");
-      const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
-      const usage = await tx.select({
-        total: sql<number>`coalesce(sum(case when ${aiGenerationRuns.status} = 'running' then ${aiGenerationRuns.reservedCostMicrousd} else coalesce(${aiGenerationRuns.estimatedCostMicrousd}, 0) end), 0)::bigint`,
-      }).from(aiGenerationRuns).where(and(eq(aiGenerationRuns.ownerId, input.ownerId), gte(aiGenerationRuns.startedAt, monthStart)));
+      const { total, where } = committedUsage(input.ownerId, now);
+      const usage = await tx.select({ total }).from(runs).where(where);
       const committed = Number(usage[0]?.total ?? 0);
       if (input.monthlyBudgetMicrousd <= 0 || committed + input.reservationMicrousd > input.monthlyBudgetMicrousd) {
         throw new AiGenerationError("budget_exhausted", "The configured monthly AI spending allowance is unavailable or exhausted.");
@@ -83,19 +101,45 @@ export class PostgresAiRunStore implements AiRunStore {
     });
   }
 
+  async recordReceipt(input: Parameters<AiRunStore["recordReceipt"]>[0]) {
+    const { ownerId, runId, responseId, estimatedCostMicrousd, inputTokens, outputTokens } = input;
+    await withDatabaseTransaction(async (tx) => {
+      // A late receipt can settle a failed or expired run, never reopen it.
+      const scope = and(eq(runs.ownerId, ownerId), eq(runs.id, runId), ne(runs.kind, "image"));
+      const updated = await tx.update(runs).set({
+        providerResponseId: responseId, estimatedCostMicrousd, inputTokens, outputTokens,
+        reservedCostMicrousd: estimatedCostMicrousd === null ? undefined : 0,
+        updatedAt: new Date(),
+      }).where(and(scope, isNull(runs.estimatedCostMicrousd), gt(runs.reservedCostMicrousd, 0),
+        or(isNull(runs.providerResponseId), responseId && estimatedCostMicrousd !== null
+          ? eq(runs.providerResponseId, responseId) : undefined),
+      )).returning({ id: runs.id });
+      if (updated.length) return;
+      const [saved] = await tx.select({
+        responseId: runs.providerResponseId, estimatedCostMicrousd: runs.estimatedCostMicrousd,
+        inputTokens: runs.inputTokens, outputTokens: runs.outputTokens,
+      }).from(runs).where(scope).limit(1);
+      if (!saved || saved.responseId !== responseId || saved.estimatedCostMicrousd !== estimatedCostMicrousd
+        || saved.inputTokens !== inputTokens || saved.outputTokens !== outputTokens) {
+        throw new AiGenerationError("provider_failure", "The generation receipt could not be recorded safely.");
+      }
+    });
+  }
+
   async complete(input: Parameters<AiRunStore["complete"]>[0]) {
     await withDatabaseTransaction(async (tx) => {
       const now = new Date();
-      const updated = await tx.update(aiGenerationRuns).set({
-        estimatedCostMicrousd: input.estimatedCostMicrousd,
+      const updated = await tx.update(runs).set({
+        ...("text" in input ? {} : {
+          estimatedCostMicrousd: input.estimatedCostMicrousd, inputTokens: input.inputTokens,
+          outputTokens: input.outputTokens, providerResponseId: input.responseId, reservedCostMicrousd: 0,
+        }),
         finishedAt: now,
-        inputTokens: input.inputTokens,
-        outputTokens: input.outputTokens,
-        providerResponseId: input.responseId,
-        reservedCostMicrousd: 0,
         status: "succeeded",
         updatedAt: now,
-      }).where(and(eq(aiGenerationRuns.id, input.runId), eq(aiGenerationRuns.ownerId, input.ownerId), eq(aiGenerationRuns.status, "running"))).returning({ id: aiGenerationRuns.id });
+      }).where(and(eq(runs.id, input.runId), eq(runs.ownerId, input.ownerId), eq(runs.status, "running"),
+        "text" in input ? and(ne(runs.kind, "image"), gt(runs.leaseExpiresAt, now)) : eq(runs.kind, "image"),
+      )).returning({ id: runs.id });
       if (!updated[0]) throw new AiGenerationError("provider_failure", "The AI generation run could not be completed safely.");
       if (input.suggestions.length > 0) await tx.insert(aiContentSuggestions).values(input.suggestions.map((suggestion, ordinal) => ({
         kind: suggestion.kind,
@@ -111,26 +155,20 @@ export class PostgresAiRunStore implements AiRunStore {
   async fail(input: Parameters<AiRunStore["fail"]>[0]) {
     await withDatabaseTransaction(async (tx) => {
       const now = new Date();
-      await tx.update(aiGenerationRuns).set({ errorCode: input.errorCode.slice(0, 128), finishedAt: now, reservedCostMicrousd: 0, status: "failed", updatedAt: now })
-        .where(and(eq(aiGenerationRuns.id, input.runId), eq(aiGenerationRuns.ownerId, input.ownerId), eq(aiGenerationRuns.status, "running")));
+      await tx.update(runs).set({
+        errorCode: input.errorCode.slice(0, 128),
+        finishedAt: now,
+        reservedCostMicrousd: input.noDispatch ? 0 : failedReservation,
+        status: "failed",
+        updatedAt: now,
+      }).where(and(eq(runs.id, input.runId), eq(runs.ownerId, input.ownerId), eq(runs.status, "running")));
     });
   }
 }
 
 export async function getAiMonthlyCommittedMicrousd(ownerId: string, now = new Date()): Promise<number> {
-  const monthStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1));
-  const usage = await withDatabaseTransaction((db) => db.select({
-    total: sql<number>`coalesce(sum(case
-      when ${aiGenerationRuns.status} = 'running' and ${aiGenerationRuns.leaseExpiresAt} > ${now}
-        then ${aiGenerationRuns.reservedCostMicrousd}
-      when ${aiGenerationRuns.status} = 'succeeded'
-        then coalesce(${aiGenerationRuns.estimatedCostMicrousd}, 0)
-      else 0
-    end), 0)::bigint`,
-  }).from(aiGenerationRuns).where(and(
-    eq(aiGenerationRuns.ownerId, ownerId),
-    gte(aiGenerationRuns.startedAt, monthStart),
-  )));
+  const { total, where } = committedUsage(ownerId, now);
+  const usage = await withDatabaseTransaction((db) => db.select({ total }).from(runs).where(where));
   return Number(usage[0]?.total ?? 0);
 }
 

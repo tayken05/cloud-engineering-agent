@@ -132,6 +132,7 @@ class MemoryStore {
     this.beginInput = input;
     return { duplicate: false, runId: "run-newsroom-1" };
   }
+  async recordReceipt(input) { this.receipt = input; }
   async complete(input) { this.active = false; this.completed.push(input); }
   async fail(input) { this.active = false; this.failed.push(input); }
 }
@@ -144,7 +145,7 @@ function provider(data) {
     async generateStructured(input) {
       this.calls += 1;
       assert.equal(input.schemaName, "cloud_prepared_post");
-      return { data, inputTokens: 600, outputTokens: 800, responseId: "mock-newsroom-response" };
+      return { readData: () => data, inputTokens: 600, outputTokens: 800, responseId: "mock-newsroom-response" };
     },
   };
 }
@@ -166,6 +167,7 @@ test("Prepare a Post accepts an empty direction and produces one persisted gener
   assert.equal(result.output.selectedCandidateIndex, 0);
   assert.equal(result.output.draft.caption.includes("trust"), true);
   assert.equal(mock.calls, 1);
+  assert.equal(store.receipt.estimatedCostMicrousd, 230);
   assert.equal(store.completed.length, 1);
   assert.equal(store.completed[0].suggestions.length, 1);
   assert.equal(store.beginInput.requestedCount, 1);
