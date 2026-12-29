@@ -1,0 +1,512 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { registerHooks } from "node:module";
+import { PgDialect } from "drizzle-orm/pg-core";
+import { getTableName } from "drizzle-orm";
+import { blankDraft } from "../src/features/content-studio/content-workspace.ts";
+
+const key = "fixture-1234567890123456";
+const id = "11111111-1111-4111-8111-111111111111";
+const formatId = "engineering-observations";
+const source = {
+  id,
+  publisher: "Vendor",
+  title: "Network change",
+  url: "https://example.org",
+  publishedAt: null,
+  publisherKind: "official_feed",
+  verificationStatus: "verified",
+  summary: "Route evidence",
+};
+const fields = { evidenceSourceItemIds: [id], verificationStatus: "evidence_backed", reviewFlags: [] };
+const draft = {
+  ...fields,
+  title: "Policy check",
+  caption: "Route filters can reject a path.",
+  explanation: "An import policy controls route selection.",
+  moderatorNotes: "",
+  pollOptions: [],
+  threadPosts: [],
+  visual: null,
+  factualClaims: [],
+  mediaRecommendation: { path: "text_only", rationale: "Brief", altText: "", imagePrompt: "" },
+};
+const prepared = {
+  worthPublishing: true,
+  selectionRationale: "Supported",
+  selectedCandidateIndex: 0,
+  draft,
+  candidates: [
+    {
+      centralPremise: "A learned network path can fail policy checks.",
+      creativeApproach: "Technical comparison",
+      editorialRisks: [],
+      evidenceBasis: "official_publisher_announcement",
+      evidenceSourceItemIds: [id],
+      formatId,
+      interestingReason: "Policy consequences",
+      mediaPath: "text_only",
+      proposedPresentation: "standalone",
+      readerExperience: "A useful distinction",
+    },
+  ],
+  idea: {
+    ...fields,
+    title: "Network routing",
+    technicalSubject: "routing",
+    formatId,
+    audience: "intermediate",
+    technicalCategory: "networking",
+    editorialPurpose: "Teach filtering",
+    whyInteresting: "Policy matters",
+    contentAngle: "Import rules",
+    engagementStyle: "teach",
+    recommendedPresentation: "standalone",
+    suggestedVisual: null,
+    seriesKey: null,
+    seriesPosition: null,
+  },
+};
+const abstain = {
+  worthPublishing: false,
+  selectionRationale: "Insufficient support",
+  selectedCandidateIndex: null,
+  draft: null,
+  idea: null,
+  candidates: [],
+};
+let db, owner, output, calls, reservations, receipt, fault, memoryReads, unknownUsage;
+const initial = {
+  ...blankDraft(formatId, "2026-01-01T00:00:00.000Z", "draft-original"),
+  title: "Routing",
+  ownerId: "owner",
+  recordVersion: 3,
+  createdAt: new Date(0),
+  updatedAt: new Date(0),
+};
+function reset(value) {
+  db = {
+    ai_generation_runs: [],
+    ai_content_suggestions: [],
+    ai_generation_evidence: [],
+    content_drafts: [structuredClone(initial)],
+    content_ideas: [],
+    content_draft_revisions: [],
+    content_draft_source_items: [{ ...source, parentId: initial.id }],
+  };
+  owner = "owner";
+  unknownUsage = false;
+  output = value;
+  calls = reservations = memoryReads = 0;
+  receipt = fault = null;
+}
+class Store {
+  async begin(input) {
+    reservations++;
+    if (db.ai_generation_runs.length) return { duplicate: true, runId: id };
+    db.ai_generation_runs.push({ ...input, id, status: "running", requestFingerprint: input.fingerprint });
+    db.ai_generation_evidence = input.evidenceIds.map((sourceItemId) => ({
+      ...source,
+      sourceItemId,
+      runId: id,
+      ownerId: owner,
+    }));
+    return { duplicate: false, runId: id };
+  }
+  async recordReceipt(value) {
+    receipt = value;
+    if (value.estimatedCostMicrousd !== null) db.ai_generation_runs[0].reservationMicrousd = 0;
+  }
+  async complete(input) {
+    db.ai_generation_runs[0].status = "succeeded";
+    db.ai_content_suggestions.push({
+      ...input.suggestions[0],
+      ownerId: owner,
+      id: "suggestion",
+      runId: id,
+      ordinal: 0,
+      editorialStatus: "proposed",
+      acceptedDraftId: null,
+      acceptedIdeaId: null,
+      editorialFeedback: null,
+    });
+    if (fault === "after receipt") throw Error("lost commit acknowledgement");
+  }
+  async fail() {}
+}
+
+// Simulate row serialization and transaction rollback around the real save routines.
+let tail = Promise.resolve();
+function transaction(fn) {
+  const task = tail.then(async () => {
+    const copy = structuredClone(db);
+    const tx = {
+      select() {
+        let rows = [];
+        const query = {
+          from(table) {
+            rows = copy[getTableName(table)] ?? [];
+            return query;
+          },
+          where(condition) {
+            const { sql, params } = new PgDialect().sqlToQuery(condition);
+            rows = rows.filter((r) => !r.ownerId || r.ownerId === owner);
+            if (sql.includes('"content_drafts"."id" =')) rows = rows.filter((r) => params.includes(r.id));
+            return query;
+          },
+          innerJoin() {
+            return query;
+          },
+          orderBy() {
+            return query;
+          },
+          limit() {
+            return query;
+          },
+          for() {
+            return query;
+          },
+          then(resolve) {
+            resolve(rows);
+          },
+        };
+        return query;
+      },
+      insert(table) {
+        return {
+          values(input) {
+            const rows = (copy[getTableName(table)] ??= []);
+            for (const row of [input].flat()) rows.push({ ...row, createdAt: new Date(0), updatedAt: new Date(0) });
+            return { onConflictDoNothing() {} };
+          },
+        };
+      },
+      delete(table) {
+        return {
+          where() {
+            copy[getTableName(table)] = [];
+          },
+        };
+      },
+      update(table) {
+        return {
+          set(values) {
+            return {
+              where() {
+                return {
+                  returning() {
+                    const name = getTableName(table);
+                    if (name === "ai_content_suggestions" && fault === "link") throw Error("interrupted linkage");
+                    const row = copy[name][0];
+                    if (values.recordVersion) values.recordVersion = row.recordVersion + 1;
+                    Object.assign(row, values);
+                    return [row];
+                  },
+                };
+              },
+            };
+          },
+        };
+      },
+    };
+    const result = await fn(tx);
+    db = copy;
+    return result;
+  });
+  tail = task.catch(() => {});
+  return task;
+}
+
+globalThis.recoveryMocks = {
+  owner: async () => owner,
+  transaction,
+  Store,
+  config: () => ({
+    enabled: true,
+    inputCostPerMillionUsd: 0.05,
+    outputCostPerMillionUsd: 0.25,
+    monthlyBudgetMicrousd: 100000,
+    requestTimeoutMs: 5000,
+  }),
+  provider: () => ({
+    id: "mock",
+    model: "mock",
+    async generateStructured() {
+      calls++;
+      return {
+        inputTokens: unknownUsage ? null : 400,
+        outputTokens: unknownUsage ? null : 600,
+        responseId: "fixture",
+        readData: () => output,
+      };
+    },
+  }),
+  memory: async () => {
+    memoryReads++;
+    return [];
+  },
+  sources: async () => [source],
+};
+const mocks = {
+  "next/cache": "export function revalidatePath(){}",
+  "@/server/auth/owner": "export const getRequiredOwnerId=m.owner",
+  "./config": "export const readAiRuntimeConfig=m.config,readOpenAiApiKey=()=>''",
+  "./openai-provider": "export const createOpenAiProvider=m.provider",
+  "./status": "export const getOwnerAiStatus=()=>({})",
+  "./repository":
+    "export const PostgresAiRunStore=m.Store,listCreativeMemory=m.memory,listCreativeEvidence=m.sources,listAiEvidence=m.sources,listExistingContentSubjects=async()=>[],getAiRunSuggestion=()=>null,getAiSuggestion=()=>null,listAiIdeaSuggestions=()=>[],setAiSuggestionDecision=()=>{}",
+};
+const hooks = registerHooks({
+  resolve(name, context, next) {
+    const code =
+      name.endsWith("/db/transaction.ts") || name.endsWith("/db/transaction")
+        ? "export const withDatabaseTransaction=m.transaction"
+        : mocks[name];
+    if (code)
+      return {
+        shortCircuit: true,
+        url: "data:text/javascript," + encodeURIComponent("const m=globalThis.recoveryMocks;" + code),
+      };
+    if (name.startsWith("@/")) return next(new URL("../src/" + name.slice(2) + ".ts", import.meta.url).href, context);
+    if (name.startsWith("./") && !name.includes(".ts") && context.parentURL?.endsWith("/ai/actions.ts"))
+      return next(name + ".ts", context);
+    return next(name, context);
+  },
+});
+const { prepareAiPostAction, generateAiDraftAction } = await import("../src/server/ai/actions.ts");
+hooks.deregister();
+const prepare = { idempotencyKey: key, direction: "routes" };
+const edit = {
+  idempotencyKey: key,
+  draftId: initial.id,
+  expectedVersion: 3,
+  intent: "develop_current",
+  angle: "filters",
+  subject: "",
+};
+for (const [name, action, request, data] of [
+  ["prepare", prepareAiPostAction, prepare, prepared],
+  ["draft", generateAiDraftAction, edit, draft],
+]) {
+  test(name + " recovery with no run cannot generate", async () => {
+    reset(data);
+    assert.equal((await action(request, true)).ok, false);
+    assert.equal(calls, 0);
+    assert.equal(reservations, 0);
+  });
+  test(name + " interrupted save rolls back, concurrent retries link once and late repeats preserve edits", async () => {
+    reset(data);
+    fault = "after receipt";
+    assert.equal((await action(request)).ok, false);
+    const usage = structuredClone(receipt),
+      run = structuredClone(db.ai_generation_runs[0]);
+
+    assert.equal(usage.estimatedCostMicrousd, 170);
+    // JSONB round trips need not preserve object insertion order.
+    const suggestion = db.ai_content_suggestions[0];
+    suggestion.payload = Object.fromEntries(Object.entries(suggestion.payload).reverse());
+    suggestion.editorialFeedback = "Preserve me";
+    fault = "link";
+    assert.equal((await action(request, true)).ok, false);
+    assert.equal(db.content_ideas.length + db.content_draft_revisions.length, 0);
+    assert.equal(db.content_drafts.length, 1);
+    assert.equal(db.content_drafts[0].recordVersion, 3);
+    fault = null;
+    const results = await Promise.all([action(request, true), action(request, true)]);
+    assert.ok(results.every((r) => r.ok));
+    const target = results[0].draftId;
+    assert.ok(target);
+    assert.equal(results[1].draftId, target);
+    assert.equal(db.ai_content_suggestions[0].acceptedDraftId, target);
+    assert.equal(db.ai_content_suggestions[0].editorialFeedback, "Preserve me");
+    assert.equal(db.content_ideas.length, name === "prepare" ? 1 : 0);
+    assert.equal(db.content_draft_revisions.length, name === "draft" ? 1 : 0);
+    assert.equal(db.content_drafts.length, name === "prepare" ? 2 : 1);
+    const row = db.content_drafts.find((r) => r.id === target);
+    assert.equal(row.caption, draft.caption);
+    assert.ok(db.content_draft_source_items.some((link) => link.draftId === target && link.sourceItemId === id));
+    if (name === "prepare") assert.equal(db.content_idea_source_items[0].sourceItemId, id);
+    row.caption = "Later edit";
+    row.recordVersion++;
+    row.status = "rejected";
+    db.ai_content_suggestions[0].editorialFeedback = "Leave alone";
+    const before = structuredClone(db);
+    assert.equal((await action(request)).draftId, target);
+    assert.deepEqual(db, before);
+    assert.deepEqual(receipt, usage);
+    assert.deepEqual(db.ai_generation_runs[0], run);
+    assert.equal(calls, 1);
+    assert.equal(reservations, 1);
+    assert.equal(memoryReads, name === "prepare" ? 1 : 0);
+  });
+  test(name + " missing, rejected, malformed, wrong-owner or mismatched records fail closed", async () => {
+    reset(data);
+    fault = "after receipt";
+    await action(request);
+    fault = null;
+    const saved = structuredClone(db);
+    for (const change of [
+      () => {
+        db.ai_content_suggestions = [];
+      },
+      () => {
+        db.ai_content_suggestions[0].payload = {};
+      },
+      () => {
+        db.ai_content_suggestions[0].payload.caption = "replacement";
+      },
+      () => {
+        db.ai_generation_runs[0].requestedCount = 2;
+      },
+      () => {
+        db.ai_content_suggestions[0].editorialStatus = "rejected";
+      },
+      () => {
+        db.ai_content_suggestions[0].acceptedDraftId = "draft-other";
+      },
+      () => {
+        db.ai_generation_evidence = [];
+      },
+      () => {
+        db.ai_generation_runs[0].status = "failed";
+      },
+      () => {
+        db.ai_content_suggestions.push(db.ai_content_suggestions[0]);
+      },
+      () => {
+        db.ai_generation_runs[0].requestFingerprint = "wrong";
+      },
+      () => {
+        db.ai_content_suggestions[0].ownerId = "other";
+      },
+      () => {
+        delete db.ai_content_suggestions[0].payload.recoveryBinding;
+      },
+      () => {
+        db.ai_content_suggestions[0].runId = "different";
+      },
+      () => {
+        owner = "other";
+      },
+    ]) {
+      db = structuredClone(saved);
+      owner = "owner";
+      change();
+      const before = structuredClone(db);
+      assert.equal((await action(request, true)).ok, false);
+      assert.deepEqual(db, before);
+    }
+    owner = "owner";
+    db = saved;
+    for (const changed of [{ angle: "different", direction: "changed" }, { idempotencyKey: key + "1" }]) {
+      assert.equal((await action({ ...request, ...changed }, true)).ok, false);
+    }
+    assert.equal(
+      (await (name === "prepare" ? generateAiDraftAction(edit, true) : prepareAiPostAction(prepare, true))).ok,
+      false,
+    );
+    assert.equal(calls, 1);
+    assert.equal(reservations, 1);
+  });
+}
+test("abstention is returned again without content or feedback overwrite", async () => {
+  reset(abstain);
+  assert.equal((await prepareAiPostAction(prepare)).noOpportunity, true);
+  assert.equal(db.ai_content_suggestions[0].editorialStatus, "rejected");
+  assert.equal((await prepareAiPostAction(prepare, true)).noOpportunity, true);
+  assert.equal(db.content_ideas.length, 0);
+  assert.equal(calls, 1);
+});
+test("deleted or stale pending draft is never recreated or overwritten", async () => {
+  reset(draft);
+  fault = "after receipt";
+  await generateAiDraftAction(edit);
+  fault = null;
+  db.content_drafts[0].recordVersion++;
+  assert.equal((await generateAiDraftAction(edit, true)).ok, false);
+  db.content_drafts = [];
+  assert.equal((await generateAiDraftAction(edit, true)).ok, false);
+  assert.equal(db.content_drafts.length, 0);
+  assert.equal(calls, 1);
+});
+
+// Exercise the exact tab retry transport with the real owner actions, including
+// a lost success response. The injected boundary holds no generated content.
+for (const [name, action, request, data] of [
+  ["prepare", prepareAiPostAction, prepare, prepared],
+  ["draft", generateAiDraftAction, edit, draft],
+]) {
+  test(name + " tab retry after lost success uses the saved identity and no generation", async (t) => {
+    const { sendGeneration, recoverGeneration, pendingRequest } =
+      await import("../src/components/content/pending-generation.ts");
+    const storage = new Map();
+    globalThis.window = Object.assign(new EventTarget(), {
+      sessionStorage: {
+        getItem: (k) => storage.get(k) ?? null,
+        setItem: (k, v) => storage.set(k, v),
+        removeItem: (k) => storage.delete(k),
+      },
+    });
+    t.after(() => {
+      delete globalThis.window;
+    });
+    reset(data);
+    let saved;
+    await assert.rejects(
+      sendGeneration(request, async (value) => {
+        saved = await action(value);
+        throw Error("lost response");
+      }),
+      /lost response/,
+    );
+    assert.ok(saved.ok);
+    assert.deepEqual(JSON.parse(pendingRequest()), request);
+    await assert.rejects(sendGeneration({ ...request, idempotencyKey: key + "2" }, action));
+    const before = structuredClone(db);
+    const result = await recoverGeneration(prepareAiPostAction, generateAiDraftAction);
+    assert.equal(result.draftId, saved.draftId);
+    assert.equal(pendingRequest(), null);
+    assert.deepEqual(db, before);
+    assert.equal(calls, 1);
+    assert.equal(reservations, 1);
+  });
+}
+
+for (const [name, action, request, data] of [
+  ["prepare", prepareAiPostAction, prepare, prepared],
+  ["draft", generateAiDraftAction, edit, draft],
+]) {
+  test(name + " recovery preserves unresolved usage and the outstanding hold", async () => {
+    reset(data);
+    unknownUsage = true;
+    fault = "link";
+    assert.equal((await action(request)).ok, false);
+    const run = structuredClone(db.ai_generation_runs[0]);
+    assert.ok(run.reservationMicrousd > 0);
+    fault = null;
+    assert.equal((await action(request, true)).ok, true);
+    assert.equal(receipt.estimatedCostMicrousd, null);
+    assert.deepEqual(db.ai_generation_runs[0], run);
+    assert.equal(calls, 1);
+    assert.equal(reservations, 1);
+  });
+}
+test("draft target, version, intent and original subject must match", async () => {
+  reset(draft);
+  fault = "after receipt";
+  const request = { ...edit, intent: "new_subject", subject: "New routing topic" };
+  await generateAiDraftAction(request);
+  fault = null;
+  for (const changes of [
+    { intent: "develop_current" },
+    { subject: "unrelated" },
+    { expectedVersion: 4 },
+    { expectedVersion: 3.5 },
+    { draftId: "draft-another" },
+  ]) {
+    assert.equal((await generateAiDraftAction({ ...request, ...changes }, true)).ok, false);
+  }
+  assert.equal((await generateAiDraftAction(request, true)).ok, true);
+  assert.equal(calls, 1);
+  assert.equal(db.content_draft_revisions.length, 1);
+});

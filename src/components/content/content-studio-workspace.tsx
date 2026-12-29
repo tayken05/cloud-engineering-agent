@@ -16,6 +16,7 @@ import {
   X_POLL_OPTION_LIMIT,
 } from "@/features/content-studio/content-workspace";
 import { useContentWorkspace } from "./content-workspace-store";
+import { dismissPending, pendingRequest, recoverGeneration, sendGeneration, subscribePending } from "./pending-generation";
 import { VisualCreator } from "./visual-creator";
 import { generateAiDraftAction, prepareAiPostAction } from "@/server/ai/actions";
 import { generateAiImageAction } from "@/server/ai/image-actions";
@@ -126,6 +127,7 @@ export function ContentStudioWorkspace({
   const [prepareDirection, setPrepareDirection] = useState("");
   const [prepareProgress, setPrepareProgress] = useState("");
   const [revisionDirection, setRevisionDirection] = useState("");
+  const pending = useSyncExternalStore(subscribePending, pendingRequest, () => null);
   const allowRecommendedImage = useSyncExternalStore(subscribeImageApproval, readImageApproval, () => false);
 
   const storedDraft = workspace.state?.drafts.find((draft) => draft.id === selectedId)
@@ -242,16 +244,40 @@ export function ContentStudioWorkspace({
     }
   }
 
+  async function recoverSavedResult() {
+    if (prepareBusy || aiBusy || workspace.busy) return;
+    setPrepareBusy(true);
+    try {
+      const result = await recoverGeneration(prepareAiPostAction, generateAiDraftAction);
+      if (!result.ok || !result.state) {
+        setPrepareProgress(result.error ?? "No saved result was confirmed. Check the workspace before starting another request.");
+        return;
+      }
+      workspace.replaceState(result.state);
+      if (result.draftId) {
+        setSelectedId(result.draftId);
+        rememberSelectedDraft(result.draftId);
+      }
+      setFeedback("");
+      setPrepareProgress(("message" in result && typeof result.message === "string" && result.message) ||
+        "Saved result confirmed. Check the current draft and revision history. No new AI request was made.");
+    } catch {
+      setPrepareProgress("Recovery could not be confirmed. Retry recovery after checking your connection.");
+    } finally {
+      setPrepareBusy(false);
+    }
+  }
+
   async function prepareOnePost() {
-    if (!aiStatus.available || prepareBusy) return;
+    if (pendingRequest() || !aiStatus.available || prepareBusy) return;
     setPrepareBusy(true);
     setPrepareProgress("Finding a worthwhile opportunity, checking content history, and developing the strongest approach…");
     setFeedback("");
     try {
-      const result = await prepareAiPostAction({
+      const result = await sendGeneration({
         direction: prepareDirection.trim(),
         idempotencyKey: `prepare-post:${crypto.randomUUID()}`,
-      });
+      }, prepareAiPostAction);
       if (result.ok && result.noOpportunity) {
         if (result.state) workspace.replaceState(result.state);
         setPrepareProgress(result.message ?? "The newsroom found no premise strong enough to prepare. No draft was created and no image was requested.");
@@ -270,6 +296,10 @@ export function ContentStudioWorkspace({
       const preparedDraft = result.state.drafts.find((draft) => draft.id === result.draftId);
       if (!preparedDraft) {
         setPrepareProgress("The post was saved, but the refreshed workspace did not return it. Reload the page to continue.");
+        return;
+      }
+      if (result.recovered) {
+        setPrepareProgress("Previously saved result confirmed. No image request was made.");
         return;
       }
       if (preparedDraft.mediaPath !== "text_only" && allowRecommendedImage && imageStatus.available) {
@@ -296,7 +326,7 @@ export function ContentStudioWorkspace({
         setPrepareProgress("Complete text-only post prepared, saved, and ready for editorial review.");
       }
     } catch {
-      setPrepareProgress("The authenticated newsroom request failed without recording a successful post.");
+      setPrepareProgress("The save could not be confirmed. Check the workspace and use Recover saved result if available.");
     } finally {
       setPrepareBusy(false);
     }
@@ -312,8 +342,17 @@ export function ContentStudioWorkspace({
     } else setFeedback(result.error ?? "The editorial decision could not be saved.");
   }
 
+  function releaseSavedEdit(saved: ContentDraft) {
+    setDraftEdits(current => {
+      if (current[saved.id] !== saved) return current;
+      const next = { ...current };
+      delete next[saved.id];
+      return next;
+    });
+  }
+
   async function revisePreparedPost() {
-    if (!editing || !aiStatus.available || aiBusy) return;
+    if (pendingRequest() || !editing || !aiStatus.available || aiBusy) return;
     setAiBusy(true);
     setFeedback("Saving the current version before preparing a revision…");
     try {
@@ -327,31 +366,31 @@ export function ContentStudioWorkspace({
         setFeedback("The current version could not be found after saving.");
         return;
       }
-      const result = await generateAiDraftAction({
+      releaseSavedEdit(editing);
+      const result = await sendGeneration({
         angle: revisionDirection.trim() || "Develop a meaningfully different treatment of the same worthwhile premise. Vary the hook, structure, and emphasis without changing supported facts.",
         draftId: persisted.id,
         expectedVersion: persisted.recordVersion,
         idempotencyKey: `ai-draft:${crypto.randomUUID()}`,
         intent: "develop_current",
         subject: "",
-      });
+      }, generateAiDraftAction);
       if (!result.ok || !result.state) {
         setFeedback(result.error ?? "The revision did not complete. The saved version remains unchanged.");
         return;
       }
       workspace.replaceState(result.state);
-      setDraftEdits({});
       setRevisionDirection("");
       setFeedback("Revised post saved. The previous copy remains available in revision history.");
     } catch {
-      setFeedback("The authenticated revision request failed. The saved version remains available.");
+      setFeedback("The save could not be confirmed. Check the workspace and use Recover saved result if available.");
     } finally {
       setAiBusy(false);
     }
   }
 
   async function generateWithAi() {
-    if (!editing || !aiStatus.available) return;
+    if (pendingRequest() || !editing || !aiStatus.available) return;
     if (aiIntent === "new_subject" && !aiSubject.trim()) {
       setFeedback("Name the new technical subject before generating. AI will not guess a topic for a blank draft.");
       return;
@@ -370,29 +409,25 @@ export function ContentStudioWorkspace({
         return;
       }
       setFeedback("Generating a validated draft with the server-only AI provider…");
-      const result = await generateAiDraftAction({
+      releaseSavedEdit(editing);
+      const result = await sendGeneration({
         angle: aiAngle.trim(),
         draftId: persistedDraft.id,
         expectedVersion: persistedDraft.recordVersion,
         idempotencyKey: `ai-draft:${crypto.randomUUID()}`,
         intent: aiIntent,
         subject: aiIntent === "new_subject" ? aiSubject.trim() : "",
-      });
+      }, generateAiDraftAction);
       if (!result.ok || !result.state) {
         setFeedback(result.error ?? "AI drafting failed without changing the saved draft.");
         return;
       }
       workspace.replaceState(result.state);
-      setDraftEdits((current) => {
-        const next: Record<string, ContentDraft> = { ...current };
-        delete next[editing.id];
-        return next;
-      });
       setReviewProblems([]);
       setAiSubject("");
       setFeedback("AI-assisted draft saved with a revision checkpoint. Review every technical claim before approval.");
     } catch {
-      setFeedback("The authenticated AI drafting request failed without changing the saved draft.");
+      setFeedback("The save could not be confirmed. Check the workspace and use Recover saved result if available.");
     } finally {
       setAiBusy(false);
     }
@@ -455,10 +490,17 @@ export function ContentStudioWorkspace({
             <span><strong>Allow a recommended AI image</strong><small>{imageStatus.available ? `Remember this owner approval on this device. Each prepared post may use at most one image request with up to $${imageStatus.maxEstimatedCostUsd.toFixed(2)} reserved from the shared $2 allowance.` : "Image generation or private media storage is unavailable. Text preparation still works."}</small></span>
           </label>
           <div className="newsroom-command-row">
-            <button type="button" className="primary-action newsroom-primary-action" disabled={prepareBusy || workspace.busy || aiBusy || imageBusy} onClick={prepareOnePost}>{prepareBusy ? "Preparing your post…" : "Prepare a Post"}</button>
+            <button type="button" className="primary-action newsroom-primary-action" disabled={!!pending || prepareBusy || workspace.busy || aiBusy || imageBusy} onClick={prepareOnePost}>{prepareBusy ? "Preparing your post…" : "Prepare a Post"}</button>
             <span className="field-note">One click creates one saved editorial package. It never publishes to X.</span>
           </div>
         </> : <div className="studio-state"><strong>AI preparation is unavailable</strong><p>{aiStatusMessage(aiStatus)}</p></div>}
+        {pending && !prepareBusy && !aiBusy ? (
+          <div className="newsroom-command-row">
+            <button type="button" className="secondary-action" disabled={workspace.busy || imageBusy} onClick={recoverSavedResult}>Recover saved result</button>
+            <button type="button" className="secondary-action" onClick={dismissPending}>Dismiss recovery</button>
+            <span className="field-note">Recovery checks the last text request in this tab without spending. Dismissing removes this retry. A new request may incur a charge.</span>
+          </div>
+        ) : null}
         {prepareProgress ? <p className="newsroom-progress" role="status" aria-live="polite">{prepareProgress}</p> : null}
       </section>
 
@@ -480,7 +522,7 @@ export function ContentStudioWorkspace({
         </div> : null}
         <div className="newsroom-review-actions">
           <button type="button" className="primary-action" disabled={workspace.busy || editing.status === "approved"} onClick={() => reviewPreparedPost("approve")}>{editing.status === "approved" ? "Approved" : "Approve"}</button>
-          <button type="button" className="secondary-action" disabled={aiBusy || workspace.busy || !aiStatus.available} onClick={revisePreparedPost}>{aiBusy ? "Revising…" : "Revise"}</button>
+          <button type="button" className="secondary-action" disabled={!!pending || prepareBusy || aiBusy || workspace.busy || !aiStatus.available} onClick={revisePreparedPost}>{aiBusy ? "Revising…" : "Revise"}</button>
           <button type="button" className="quiet-action" disabled={workspace.busy || editing.status === "rejected"} onClick={() => reviewPreparedPost("reject")}>{editing.status === "rejected" ? "Rejected" : "Reject"}</button>
           <button type="button" className="secondary-action" onClick={copyDraft}>Copy</button>
         </div>
@@ -545,7 +587,7 @@ export function ContentStudioWorkspace({
                   <textarea rows={3} maxLength={600} value={aiAngle} onChange={(event) => setAiAngle(event.target.value)} placeholder="Optional: emphasize first principles, make the troubleshooting scenario harder, or use a more concise hook." />
                 </label>
                 <div className="studio-actions wide-field">
-                  <button className="primary-action" disabled={aiBusy || workspace.busy || (aiIntent === "new_subject" && !aiSubject.trim())} type="button" onClick={generateWithAi}>{aiBusy ? "Generating securely…" : aiIntent === "new_subject" ? "Generate new subject" : "Generate different version"}</button>
+                  <button className="primary-action" disabled={!!pending || prepareBusy || aiBusy || workspace.busy || (aiIntent === "new_subject" && !aiSubject.trim())} type="button" onClick={generateWithAi}>{aiBusy ? "Generating securely…" : aiIntent === "new_subject" ? "Generate new subject" : "Generate different version"}</button>
                   <span className="field-note">The output is validated, saved as a new revision, and always requires human technical review.</span>
                 </div>
               </div>

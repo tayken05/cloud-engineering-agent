@@ -88,9 +88,15 @@ export async function saveContentIdea(ownerId: string, input: unknown): Promise<
   });
 }
 
-export async function saveContentDraft(ownerId: string, input: unknown): Promise<void> {
+type WorkspaceTransaction = Parameters<Parameters<typeof withDatabaseTransaction>[0]>[0];
+
+function withWorkspaceWrite(transaction: WorkspaceTransaction | undefined, write: (tx: WorkspaceTransaction) => Promise<void>) {
+  return transaction ? write(transaction) : withDatabaseTransaction(write);
+}
+
+export async function saveContentDraft(ownerId: string, input: unknown, transaction?: WorkspaceTransaction): Promise<void> {
   const draft = validateDraftInput(input);
-  await withDatabaseTransaction(async (tx) => {
+  await withWorkspaceWrite(transaction, async (tx) => {
     const existing = await tx.select().from(contentDrafts).where(and(eq(contentDrafts.id, draft.id), eq(contentDrafts.ownerId, ownerId))).limit(1);
     if (draft.ideaId) {
       const idea = await tx.select({ id: contentIdeas.id }).from(contentIdeas).where(and(eq(contentIdeas.id, draft.ideaId), eq(contentIdeas.ownerId, ownerId))).limit(1);
@@ -115,11 +121,11 @@ export async function saveContentDraft(ownerId: string, input: unknown): Promise
   });
 }
 
-export async function savePreparedContentPackage(ownerId: string, ideaInput: unknown, draftInput: unknown): Promise<void> {
+export async function savePreparedContentPackage(ownerId: string, ideaInput: unknown, draftInput: unknown, transaction: WorkspaceTransaction): Promise<void> {
   const idea = validateIdeaInput(ideaInput);
   const draft = validateDraftInput(draftInput);
   if (draft.ideaId !== idea.id) throw new Error("The prepared draft must reference its prepared idea.");
-  await withDatabaseTransaction(async (tx) => {
+  await withWorkspaceWrite(transaction, async (tx) => {
     await tx.insert(contentIdeas).values({
       id: idea.id, ownerId, subject: idea.subject, technicalCategory: idea.technicalCategory,
       formatId: idea.formatId, audience: idea.audience, educationalObjective: idea.educationalObjective,
