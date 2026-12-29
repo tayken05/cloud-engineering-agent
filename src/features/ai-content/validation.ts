@@ -210,7 +210,7 @@ export function validateDraftOutput(value: unknown, formatId: ContentFormatId, a
   if (caption && countXCharacters(caption) > X_POST_CHARACTER_LIMIT) flags.push("The standalone caption exceeds 280 characters.");
   if (threadPosts.some((post) => countXCharacters(post) > X_POST_CHARACTER_LIMIT)) flags.push("One or more thread posts exceed 280 characters.");
   if (format.mode === "thread" && threadPosts.length < 2) flags.push("The selected format requires at least two thread posts.");
-  if (format.mode === "poll" && (pollOptions.length < 2 || pollOptions.some((option) => countXCharacters(option) > X_POLL_OPTION_LIMIT))) flags.push("The poll requires 2–4 options of at most 25 characters.");
+  if (format.mode === "poll" && (pollOptions.length < 2 || pollOptions.some((option) => countXCharacters(option) > X_POLL_OPTION_LIMIT))) flags.push("The poll requires 2 to 4 options of at most 25 characters.");
   if (DANGEROUS_COMMAND.test(`${caption}\n${explanation}\n${threadPosts.join("\n")}`)) flags.push("A potentially destructive command requires manual technical review.");
   if (claims.some((claim) => claim.reviewStatus === "needs_review") || ids.length === 0 || flags.length > 0) safeStatus = "needs_review";
   if (formatId === "historical-first-principles" && ids.length === 0) flags.push("Historical chronology lacks supporting evidence.");
@@ -292,7 +292,22 @@ function preparedIdea(value: unknown, allowedEvidence: ReadonlySet<string>): AiP
   return { audience, contentAngle, editorialPurpose, engagementStyle, evidenceSourceItemIds: ids, formatId, recommendedPresentation, reviewFlags: [...new Set(flags)].slice(0, 12), seriesKey, seriesPosition, suggestedVisual, technicalCategory, technicalSubject, title, verificationStatus: safeStatus, whyInteresting };
 }
 
-export function validatePreparedPostOutput(value: unknown, allowedEvidence: ReadonlySet<string>): AiPreparedPostOutput {
+const UNVERIFIED_CLAIM_WARNING = "The selected premise contains an unverified claim.";
+
+// After the recovery binding is checked, separate only the exact extra flag
+// appended by this validator. Revalidate the entire provider-sized list below,
+// then derive the same warning again from the selected candidate.
+function withoutDerivedOverflow(value: unknown, limit: number): unknown {
+  const item = record(value);
+  const flags = item?.reviewFlags;
+  if (item?.verificationStatus !== "needs_review" || !Array.isArray(flags) ||
+      flags.length !== limit + 1 || flags.indexOf(UNVERIFIED_CLAIM_WARNING) !== limit) return value;
+  return { ...item, reviewFlags: flags.slice(0, limit) };
+}
+
+export function validatePreparedPostOutput(
+  value: unknown, allowedEvidence: ReadonlySet<string>, source: "provider" | "stored" = "provider",
+): AiPreparedPostOutput {
   const item = record(value);
   const selectionRationale = boundedText(item?.selectionRationale, 1200);
   if (!item || typeof item.worthPublishing !== "boolean" || !selectionRationale || !Array.isArray(item.candidates) || item.candidates.length > 3) {
@@ -320,9 +335,10 @@ export function validatePreparedPostOutput(value: unknown, allowedEvidence: Read
   const selectedCandidateIndex = typeof item.selectedCandidateIndex === "number" ? Math.floor(item.selectedCandidateIndex) : -1;
   const selected = safeCandidates[selectedCandidateIndex];
   if (!selected || selectedCandidateIndex < 0 || selectedCandidateIndex >= safeCandidates.length) throw new AiGenerationError("invalid_output", "The selected creative candidate is invalid.");
-  const idea = preparedIdea(item.idea, allowedEvidence);
+  const derivedWarning = source === "stored" && selected.evidenceBasis === "unverified_claim";
+  const idea = preparedIdea(derivedWarning ? withoutDerivedOverflow(item.idea, 12) : item.idea, allowedEvidence);
   if (!idea) throw new AiGenerationError("invalid_output", "The provider did not return a valid selected idea.");
-  const draft = validateDraftOutput(item.draft, idea.formatId, allowedEvidence);
+  const draft = validateDraftOutput(derivedWarning ? withoutDerivedOverflow(item.draft, 20) : item.draft, idea.formatId, allowedEvidence);
   if (idea.formatId !== selected.formatId || idea.recommendedPresentation !== selected.proposedPresentation || draft.mediaRecommendation.path !== selected.mediaPath) {
     throw new AiGenerationError("invalid_output", "The finished package does not match the selected creative candidate.");
   }
@@ -341,8 +357,8 @@ export function validatePreparedPostOutput(value: unknown, allowedEvidence: Read
   if (selected.evidenceBasis === "unverified_claim") {
     return {
       candidates: safeCandidates,
-      draft: { ...draft, reviewFlags: [...new Set([...draft.reviewFlags, "The selected premise contains an unverified claim."])], verificationStatus: "needs_review" },
-      idea: { ...idea, reviewFlags: [...new Set([...idea.reviewFlags, "The selected premise contains an unverified claim."])], verificationStatus: "needs_review" },
+      draft: { ...draft, reviewFlags: [...new Set([...draft.reviewFlags, UNVERIFIED_CLAIM_WARNING])], verificationStatus: "needs_review" },
+      idea: { ...idea, reviewFlags: [...new Set([...idea.reviewFlags, UNVERIFIED_CLAIM_WARNING])], verificationStatus: "needs_review" },
       selectedCandidateIndex,
       selectionRationale,
       worthPublishing: true,

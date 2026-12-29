@@ -1,3 +1,4 @@
+import { validateDraftOutput, validatePreparedPostOutput } from "../src/features/ai-content/validation.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { registerHooks } from "node:module";
@@ -509,4 +510,120 @@ test("draft target, version, intent and original subject must match", async () =
   assert.equal((await generateAiDraftAction(request, true)).ok, true);
   assert.equal(calls, 1);
   assert.equal(db.content_draft_revisions.length, 1);
+});
+
+const pollFormat = "polls-interactive-questions";
+const unverifiedWarning = "The selected premise contains an unverified claim.";
+const allowed = new Set([id]);
+
+function unverifiedWithFlags(field, count) {
+  const value = structuredClone(prepared);
+  value.candidates[0].evidenceBasis = "unverified_claim";
+  value[field].reviewFlags = Array.from({ length: count }, (_, i) => `${field} concern ${i + 1}`);
+  return value;
+}
+
+const roundTrip = (value) => JSON.parse(JSON.stringify(value));
+const validatePoll = (value) => validateDraftOutput(value, pollFormat, allowed);
+const validatePackage = (value, source = "provider") => validatePreparedPostOutput(value, allowed, source);
+
+for (const [name, data, field] of [
+  ["one poll option", { ...draft, pollOptions: ["Yes"] }],
+  ["26-character option", { ...draft, pollOptions: ["Yes", "x".repeat(26)] }],
+  ["12 idea warnings", unverifiedWithFlags("idea", 12), "idea"],
+  ["20 draft warnings", unverifiedWithFlags("draft", 20), "draft"],
+]) {
+  const validate = field ? validatePackage : validatePoll;
+  test(name + " remains stable through repeated stored JSON validation", () => {
+    const first = validate(data);
+    if (field) {
+      assert.deepEqual(first[field].reviewFlags, [...data[field].reviewFlags, unverifiedWarning]);
+      for (const part of [first.idea, first.draft]) {
+        assert.equal(part.verificationStatus, "needs_review");
+        assert.ok(part.reviewFlags.includes(unverifiedWarning));
+      }
+    } else {
+      assert.equal(first.verificationStatus, "needs_review");
+      assert.match(first.reviewFlags[0], /poll requires .*25 characters/);
+    }
+    const second = validate(roundTrip(first), "stored");
+    assert.deepEqual(second, first);
+    assert.deepEqual(validate(roundTrip(second), "stored"), first);
+  });
+
+  for (const interrupted of [false, true]) {
+    test(name + (interrupted ? " interrupted save" : " normal save") + " and repeated retry", async () => {
+      reset(data);
+      if (!field) db.content_drafts[0].formatId = pollFormat;
+      const action = field ? prepareAiPostAction : generateAiDraftAction;
+      const request = field ? prepare : edit;
+      if (interrupted) fault = "link";
+      let result = await action(request);
+      const metering = structuredClone(receipt);
+      const run = structuredClone(db.ai_generation_runs[0]);
+      assert.equal(metering.estimatedCostMicrousd, 170);
+      assert.equal(run.reservationMicrousd, 0);
+      assert.equal(run.status, "succeeded");
+      if (interrupted) {
+        assert.equal(result.ok, false);
+        assert.equal(db.ai_content_suggestions[0].editorialStatus, "proposed");
+        assert.equal(db.content_drafts.length, 1);
+        assert.equal(db.content_draft_revisions.length + db.content_ideas.length, 0);
+        fault = null;
+        result = await action(request, true);
+      }
+      assert.equal(result.ok, true);
+      const saved = db.content_drafts.find((row) => row.id === result.draftId);
+      assert.equal(saved.status, "needs_review");
+      assert.equal(db.ai_content_suggestions[0].acceptedDraftId, saved.id);
+      assert.equal(db.content_drafts.length, field ? 2 : 1);
+      assert.equal(db.content_ideas.length, field ? 1 : 0);
+      assert.equal(db.content_draft_revisions.length, field ? 0 : 1);
+      if (field) {
+        const ideaNotes = db.content_ideas[0].notes.split("\n");
+        const draftNotes = saved.moderatorNotes.split("\n");
+        for (const notes of [ideaNotes, draftNotes]) assert.ok(notes.includes(unverifiedWarning));
+        for (const flag of data[field].reviewFlags) assert.ok((field === "idea" ? ideaNotes : draftNotes).includes(flag));
+      } else {
+        assert.match(saved.moderatorNotes, /poll requires .*25 characters/);
+        assert.deepEqual(saved.pollOptions, data.pollOptions);
+      }
+      const snapshot = structuredClone(db);
+      for (let i = 0; i < 2; i++) {
+        const retry = await action(request, true);
+        assert.equal(retry.ok, true);
+        assert.equal(retry.draftId, saved.id);
+        assert.deepEqual(db, snapshot);
+      }
+      assert.equal(calls, 1);
+      assert.equal(reservations, 1);
+      assert.deepEqual(receipt, metering);
+      assert.deepEqual(db.ai_generation_runs[0], run);
+    });
+  }
+}
+
+test("ordinary poll and prepared controls stay stable and forbidden dashes remain rejected", () => {
+  const valid = validatePoll({ ...draft, pollOptions: ["Yes", "No"] });
+  assert.equal(valid.verificationStatus, "evidence_backed");
+  assert.deepEqual(valid.reviewFlags, []);
+  assert.deepEqual(validatePoll(roundTrip(valid)), valid);
+  const normal = validatePackage(prepared);
+  assert.deepEqual(validatePackage(roundTrip(normal), "stored"), normal);
+  for (const dash of ["\u2013", "\u2014"]) {
+    assert.throws(() => validatePoll({ ...draft, reviewFlags: ["flag" + dash] }), { code: "invalid_output" });
+  }
+});
+
+test("provider limits reject even lookalike application warnings and malformed stored overflow", () => {
+  for (const [field, limit] of [["idea", 12], ["draft", 20]]) {
+    const value = unverifiedWithFlags(field, limit + 1);
+    assert.throws(() => validatePackage(value), { code: "invalid_output" });
+    assert.throws(() => validatePackage(value, "stored"), { code: "invalid_output" });
+    value[field].reviewFlags[limit] = unverifiedWarning;
+    value[field].verificationStatus = "needs_review";
+    assert.throws(() => validatePackage(value), { code: "invalid_output" });
+    value.candidates[0].evidenceBasis = "official_publisher_announcement";
+    assert.throws(() => validatePackage(value, "stored"), { code: "invalid_output" });
+  }
 });

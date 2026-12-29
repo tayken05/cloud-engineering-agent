@@ -106,7 +106,7 @@ export async function applySavedGeneration(ownerId: string, request: Request, ex
       await decide("accepted");
       return { draftId };
     } else {
-      const generated = validatePreparedPostOutput(payload, allowed);
+      const generated = validatePreparedPostOutput(payload, allowed, "stored");
       if (!generated.worthPublishing) {
         if (accepted) throw new RecoveryUnavailable();
         if (row.editorialStatus === "proposed") await decide("rejected", generated.selectionRationale);
