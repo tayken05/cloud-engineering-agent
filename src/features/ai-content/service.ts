@@ -19,6 +19,7 @@ import {
   type AiDraftOutput,
   type AiIdeaSuggestion,
   type AiPreparedPostOutput,
+  type AiProviderRequest,
   type AiResearchEvidence,
   type AiRunStore,
   type AiRuntimeConfig,
@@ -34,13 +35,30 @@ function ensureEnabled(config: AiRuntimeConfig) {
   if (config.monthlyBudgetMicrousd <= 0) throw new AiGenerationError("budget_exhausted", "The AI monthly allowance is zero.");
 }
 
-function estimatedInputTokens(value: string): number {
-  // UTF-8 byte length is a conservative upper bound for tokenizer pieces.
-  return new TextEncoder().encode(value).byteLength;
+function reserveText(config: AiRuntimeConfig, instructions: string, input: string, schema: object, maxOutput: number) {
+  // Count serialized UTF-8 bytes including the schema, plus an allowance for request framing.
+  const bytes = new TextEncoder().encode(JSON.stringify({ instructions, input, schema })).byteLength;
+  const reservation = estimateCostMicrousd(config, bytes + 4096, maxOutput);
+  if (!Number.isSafeInteger(reservation) || reservation <= 0) {
+    throw new AiGenerationError("invalid_configuration", "A positive text reservation is required.");
+  }
+  return reservation;
 }
 
 export function estimateCostMicrousd(config: AiRuntimeConfig, inputTokens: number, outputTokens: number): number {
   return Math.ceil(inputTokens * config.inputCostPerMillionUsd + outputTokens * config.outputCostPerMillionUsd);
+}
+
+async function requestText(
+  input: { config: AiRuntimeConfig; ownerId: string; provider: AiTextProvider; store: AiRunStore },
+  runId: string,
+  request: AiProviderRequest,
+) {
+  const { inputTokens, outputTokens, responseId, readData } = await input.provider.generateStructured(request);
+  const estimatedCostMicrousd = inputTokens === null || outputTokens === null
+    ? null : estimateCostMicrousd(input.config, inputTokens, outputTokens);
+  await input.store.recordReceipt({ ownerId: input.ownerId, runId, inputTokens, outputTokens, responseId, estimatedCostMicrousd });
+  return readData();
 }
 
 function payload(value: object): Readonly<Record<string, unknown>> {
@@ -62,7 +80,8 @@ export async function generateIdeaBatch(input: Readonly<{
   const allowedEvidence = new Set(evidence.map((item) => item.id));
   const instructions = ideaInstructions();
   const providerInput = ideaInput(request, evidence, input.existingSubjects);
-  const reservationMicrousd = estimateCostMicrousd(input.config, estimatedInputTokens(`${instructions}\n${providerInput}`), IDEA_MAX_OUTPUT_TOKENS);
+  const schema = ideaOutputSchema();
+  const reservationMicrousd = reserveText(input.config, instructions, providerInput, schema, IDEA_MAX_OUTPUT_TOKENS);
   const fingerprint = requestFingerprint({ request, evidenceIds: [...allowedEvidence].sort() });
   const reservation = await input.store.begin({
     evidenceIds: [...allowedEvidence], fingerprint, idempotencyKey: request.idempotencyKey,
@@ -70,28 +89,26 @@ export async function generateIdeaBatch(input: Readonly<{
     ownerId: input.ownerId, provider: input.provider.id, requestedCount: request.batchSize, reservationMicrousd,
   });
   if (reservation.duplicate) return { duplicate: true, runId: reservation.runId, suggestions: [] };
+  let signal: AbortSignal | undefined;
   try {
-    const signal = AbortSignal.timeout(input.config.requestTimeoutMs);
-    const result = await input.provider.generateStructured({ input: providerInput, instructions, maxOutputTokens: IDEA_MAX_OUTPUT_TOKENS, schema: ideaOutputSchema(), schemaName: "cloud_content_idea_batch", signal });
-    const suggestions = validateIdeaSuggestions(result.data, allowedEvidence, request.batchSize);
+    signal = AbortSignal.timeout(input.config.requestTimeoutMs);
+    const data = await requestText(input, reservation.runId, { input: providerInput, instructions, maxOutputTokens: IDEA_MAX_OUTPUT_TOKENS, schema, schemaName: "cloud_content_idea_batch", signal });
+    const suggestions = validateIdeaSuggestions(data, allowedEvidence, request.batchSize);
     const prior = [...input.existingSubjects];
     for (const suggestion of suggestions) {
       if (isNearDuplicate(`${suggestion.title} ${suggestion.technicalSubject}`, prior)) throw new AiGenerationError("invalid_output", "The generated batch repeated existing or proposed content.");
       prior.push(`${suggestion.title} ${suggestion.technicalSubject}`);
     }
     await input.store.complete({
-      estimatedCostMicrousd: estimateCostMicrousd(input.config, result.inputTokens, result.outputTokens),
-      inputTokens: result.inputTokens,
-      outputTokens: result.outputTokens,
+      text: true,
       ownerId: input.ownerId,
-      responseId: result.responseId,
       runId: reservation.runId,
       suggestions: suggestions.map((suggestion) => ({ kind: "idea_batch" as const, payload: payload(suggestion), verificationStatus: suggestion.verificationStatus })),
     });
     return { duplicate: false, runId: reservation.runId, suggestions };
   } catch (error) {
     const safe = error instanceof AiGenerationError ? error : new AiGenerationError("provider_failure", "AI idea generation failed.");
-    await input.store.fail({ errorCode: safe.code, ownerId: input.ownerId, runId: reservation.runId });
+    await input.store.fail({ noDispatch: !signal, errorCode: safe.code, ownerId: input.ownerId, runId: reservation.runId });
     throw safe;
   }
 }
@@ -111,7 +128,8 @@ export async function preparePost(input: Readonly<{
   const allowedEvidence = new Set(evidence.map((item) => item.id));
   const instructions = preparePostInstructions();
   const providerInput = preparePostInput(request.direction, evidence, input.creativeMemory);
-  const reservationMicrousd = estimateCostMicrousd(input.config, estimatedInputTokens(`${instructions}\n${providerInput}`), PREPARED_POST_MAX_OUTPUT_TOKENS);
+  const schema = preparedPostOutputSchema();
+  const reservationMicrousd = reserveText(input.config, instructions, providerInput, schema, PREPARED_POST_MAX_OUTPUT_TOKENS);
   const fingerprint = requestFingerprint({ direction: request.direction, evidenceIds: [...allowedEvidence].sort(), memory: input.creativeMemory.slice(0, 30) });
   const reservation = await input.store.begin({
     evidenceIds: [...allowedEvidence], fingerprint, idempotencyKey: request.idempotencyKey,
@@ -119,17 +137,18 @@ export async function preparePost(input: Readonly<{
     ownerId: input.ownerId, provider: input.provider.id, requestedCount: 1, reservationMicrousd,
   });
   if (reservation.duplicate) return { duplicate: true, output: null, runId: reservation.runId };
+  let signal: AbortSignal | undefined;
   try {
-    const signal = AbortSignal.timeout(input.config.requestTimeoutMs);
-    const result = await input.provider.generateStructured({
+    signal = AbortSignal.timeout(input.config.requestTimeoutMs);
+    const data = await requestText(input, reservation.runId, {
       input: providerInput,
       instructions,
       maxOutputTokens: PREPARED_POST_MAX_OUTPUT_TOKENS,
-      schema: preparedPostOutputSchema(),
+      schema,
       schemaName: "cloud_prepared_post",
       signal,
     });
-    const output = validatePreparedPostOutput(result.data, allowedEvidence);
+    const output = validatePreparedPostOutput(data, allowedEvidence);
     const evidenceById = new Map(evidence.map((item) => [item.id, item]));
     for (const candidate of output.candidates) {
       const candidateEvidence = candidate.evidenceSourceItemIds.flatMap((id) => {
@@ -160,18 +179,15 @@ export async function preparePost(input: Readonly<{
       throw new AiGenerationError("invalid_output", "The prepared post repeated existing content.");
     }
     await input.store.complete({
-      estimatedCostMicrousd: estimateCostMicrousd(input.config, result.inputTokens, result.outputTokens),
-      inputTokens: result.inputTokens,
-      outputTokens: result.outputTokens,
+      text: true,
       ownerId: input.ownerId,
-      responseId: result.responseId,
       runId: reservation.runId,
       suggestions: [{ kind: "draft", payload: payload(output), verificationStatus: output.draft?.verificationStatus ?? "needs_review" }],
     });
     return { duplicate: false, output, runId: reservation.runId };
   } catch (error) {
     const safe = error instanceof AiGenerationError ? error : new AiGenerationError("provider_failure", "Prepare a Post failed.");
-    await input.store.fail({ errorCode: safe.code, ownerId: input.ownerId, runId: reservation.runId });
+    await input.store.fail({ noDispatch: !signal, errorCode: safe.code, ownerId: input.ownerId, runId: reservation.runId });
     throw safe;
   }
 }
@@ -197,29 +213,28 @@ export async function generateDraft(input: Readonly<{
   const instructions = draftInstructions(input.draft.formatId);
   const providerInput = draftInput(input.draft, input.idea, input.angle, evidence, input.intent, input.subject, input.existingContent, input.imageDescription);
   const fingerprint = requestFingerprint({ angle: input.angle, draftId: input.draft.id, evidenceIds: [...allowedEvidence].sort(), formatId: input.draft.formatId, intent: input.intent, subject: input.subject, version: input.draft.recordVersion });
-  const reservationMicrousd = estimateCostMicrousd(input.config, estimatedInputTokens(`${instructions}\n${providerInput}`), DRAFT_MAX_OUTPUT_TOKENS);
+  const schema = draftOutputSchema();
+  const reservationMicrousd = reserveText(input.config, instructions, providerInput, schema, DRAFT_MAX_OUTPUT_TOKENS);
   const reservation = await input.store.begin({ evidenceIds: [...allowedEvidence], fingerprint, idempotencyKey: input.idempotencyKey, kind: "draft", model: input.provider.model, monthlyBudgetMicrousd: input.config.monthlyBudgetMicrousd, ownerId: input.ownerId, provider: input.provider.id, requestedCount: 1, reservationMicrousd });
   if (reservation.duplicate) return { duplicate: true, output: null, runId: reservation.runId };
+  let signal: AbortSignal | undefined;
   try {
-    const signal = AbortSignal.timeout(input.config.requestTimeoutMs);
-    const result = await input.provider.generateStructured({ input: providerInput, instructions, maxOutputTokens: DRAFT_MAX_OUTPUT_TOKENS, schema: draftOutputSchema(), schemaName: "cloud_content_draft", signal });
-    const output = validateDraftOutput(result.data, input.draft.formatId, allowedEvidence);
+    signal = AbortSignal.timeout(input.config.requestTimeoutMs);
+    const data = await requestText(input, reservation.runId, { input: providerInput, instructions, maxOutputTokens: DRAFT_MAX_OUTPUT_TOKENS, schema, schemaName: "cloud_content_draft", signal });
+    const output = validateDraftOutput(data, input.draft.formatId, allowedEvidence);
     if (isNearDuplicate(`${output.title} ${output.caption} ${output.threadPosts.join(" ")}`, input.existingContent)) {
       throw new AiGenerationError("invalid_output", "The generated draft was too similar to existing content.");
     }
     await input.store.complete({
-      estimatedCostMicrousd: estimateCostMicrousd(input.config, result.inputTokens, result.outputTokens),
-      inputTokens: result.inputTokens,
-      outputTokens: result.outputTokens,
+      text: true,
       ownerId: input.ownerId,
-      responseId: result.responseId,
       runId: reservation.runId,
       suggestions: [{ kind: "draft", payload: payload(output), verificationStatus: output.verificationStatus }],
     });
     return { duplicate: false, output, runId: reservation.runId };
   } catch (error) {
     const safe = error instanceof AiGenerationError ? error : new AiGenerationError("provider_failure", "AI draft generation failed.");
-    await input.store.fail({ errorCode: safe.code, ownerId: input.ownerId, runId: reservation.runId });
+    await input.store.fail({ noDispatch: !signal, errorCode: safe.code, ownerId: input.ownerId, runId: reservation.runId });
     throw safe;
   }
 }

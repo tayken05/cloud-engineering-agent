@@ -69,6 +69,7 @@ class MemoryStore {
     this.active = true; this.reserved += input.reservationMicrousd;
     return { duplicate: false, runId: `run-${this.completed.length + this.failed.length + 1}` };
   }
+  async recordReceipt(input) { this.receipt = input; }
   async complete(input) { this.active = false; this.completed.push(input); }
   async fail(input) { this.active = false; this.failed.push(input); }
 }
@@ -80,7 +81,7 @@ function provider(data, delay = 0) {
     async generateStructured(input) {
       assert.equal(input.schemaName.startsWith("cloud_content_"), true);
       if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
-      return { data, inputTokens: 400, outputTokens: 600, responseId: "mock-response" };
+      return { readData: () => data, inputTokens: 400, outputTokens: 600, responseId: "mock-response" };
     },
   };
 }
@@ -160,7 +161,7 @@ test("idea generation validates and persists a small structured batch", async ()
   assert.equal(result.suggestions.length, 3);
   assert.equal(store.completed.length, 1);
   assert.equal(store.completed[0].suggestions.length, 3);
-  assert.ok(store.completed[0].estimatedCostMicrousd > 0);
+  assert.equal(store.receipt.estimatedCostMicrousd, 170);
 });
 
 test("unsupported historical claims and incomplete analogies are forced to Needs Review", () => {
@@ -192,6 +193,7 @@ test("publisher prompt injection remains bounded untrusted data", () => {
 test("draft generation preserves evidence, X thread boundaries, and safe visual templates", async () => {
   const store = new MemoryStore();
   const result = await generateDraft({ angle: "Use a packet journey", config, draft, evidence, existingContent: [], idempotencyKey: "ai-draft:11111111-1111-4111-8111-111111111111", idea: null, intent: "new_subject", ownerId: "owner", provider: provider(draftOutput()), store, subject: "Cloud routing" });
+  assert.equal(store.receipt.estimatedCostMicrousd, 170);
   assert.equal(result.output.threadPosts.length, 2);
   assert.equal(result.output.visual.templateId, "cloud-architecture");
   assert.equal(result.output.evidenceSourceItemIds[0], evidenceId);
@@ -233,12 +235,13 @@ test("owner workspace status reflects the database-backed monthly allowance", ()
   assert.equal(applyAiBudgetAvailability(available, Number.NaN, 2_000_000).reason, "status_unavailable");
 });
 
-test("provider failure and timeout release the reservation with safe error codes", async () => {
+test("provider failure and timeout retain the reservation with safe error codes", async () => {
   for (const code of ["provider_failure", "provider_timeout"]) {
     const store = new MemoryStore();
     const failing = { id: "mock", model: "mock", async generateStructured() { throw new AiGenerationError(code, "safe"); } };
     await assert.rejects(generateIdeaBatch({ config, evidence, existingSubjects: [], ownerId: "owner", provider: failing, request: request(`ai-ideas:${code.padEnd(36, "1").slice(0, 36)}`), store }), (error) => error.code === code);
     assert.equal(store.failed[0].errorCode, code);
+    assert.equal(store.failed[0].noDispatch, false);
   }
 });
 

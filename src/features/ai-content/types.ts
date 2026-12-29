@@ -172,9 +172,9 @@ export type AiProviderRequest = Readonly<{
 }>;
 
 export type AiProviderResult = Readonly<{
-  data: unknown;
-  inputTokens: number;
-  outputTokens: number;
+  readData(): unknown;
+  inputTokens: number | null;
+  outputTokens: number | null;
   responseId: string | null;
 }>;
 
@@ -227,12 +227,21 @@ export interface AiRunStore {
     requestedCount: number;
     reservationMicrousd: number;
   }>): Promise<AiRunReservation>;
-  complete(input: Readonly<{
+  recordReceipt(input: Readonly<{
+    ownerId: string;
+    runId: string;
+    responseId: string | null;
+    inputTokens: number | null;
+    outputTokens: number | null;
+    estimatedCostMicrousd: number | null;
+  }>): Promise<void>;
+  complete(input: Readonly<({ text: true } | {
     estimatedCostMicrousd: number;
     inputTokens: number;
     outputTokens: number;
-    ownerId: string;
     responseId: string | null;
+  }) & {
+    ownerId: string;
     runId: string;
     suggestions: readonly Readonly<{
       kind: "idea_batch" | "draft" | "image";
@@ -240,7 +249,7 @@ export interface AiRunStore {
       verificationStatus: AiVerificationStatus;
     }>[];
   }>): Promise<void>;
-  fail(input: Readonly<{ errorCode: string; ownerId: string; runId: string }>): Promise<void>;
+  fail(input: Readonly<{ noDispatch?: boolean; errorCode: string; ownerId: string; runId: string }>): Promise<void>;
 }
 
 export class AiGenerationError extends Error {
