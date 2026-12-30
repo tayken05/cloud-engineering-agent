@@ -4,15 +4,14 @@ import { revalidatePath } from "next/cache";
 
 import { generateDraft, generateIdeaBatch, preparePost } from "@/features/ai-content/service";
 import { prepareDraftGenerationContext } from "@/features/ai-content/draft-context";
-import { AiGenerationError, type AiIdeaRequest, type AiPublicStatus, type AiResearchEvidence } from "@/features/ai-content/types";
-import { validateDraftRequest, validateIdeaSuggestions } from "@/features/ai-content/validation";
+import { AiGenerationError, type AiDraftRequest, type AiPreparePostRequest, type AiIdeaRequest, type AiPublicStatus, type AiResearchEvidence } from "@/features/ai-content/types";
+import { validateDraftRequest, validateIdeaSuggestions, validatePreparePostRequest } from "@/features/ai-content/validation";
 import type { ContentWorkspaceState, EvidenceReference } from "@/features/content-studio/content-types";
 import { getRequiredOwnerId } from "@/server/auth/owner";
-import { loadContentWorkspace, saveContentDraft, saveContentIdea, savePreparedContentPackage } from "@/server/content/workspace-repository";
+import { loadContentWorkspace, saveContentIdea } from "@/server/content/workspace-repository";
 import { readAiRuntimeConfig, readOpenAiApiKey } from "./config";
 import { createOpenAiProvider } from "./openai-provider";
 import {
-  getAiRunSuggestion,
   getAiSuggestion,
   listCreativeEvidence,
   listCreativeMemory,
@@ -23,6 +22,7 @@ import {
   setAiSuggestionDecision,
   type AiSuggestionView,
 } from "./repository";
+import { applySavedGeneration, RecoveryUnavailable } from "./draft-recovery";
 import { getOwnerAiStatus } from "./status";
 
 export type AiIdeaActionResult = Readonly<{
@@ -32,6 +32,7 @@ export type AiIdeaActionResult = Readonly<{
 }>;
 
 export type AiDraftActionResult = Readonly<{
+  draftId?: string;
   error?: string;
   ok: boolean;
   state?: ContentWorkspaceState;
@@ -40,6 +41,7 @@ export type AiDraftActionResult = Readonly<{
 export type PreparePostActionResult = Readonly<{
   draftId?: string;
   error?: string;
+  recovered?: boolean;
   mediaPath?: "text_only" | "text_first" | "image_first";
   message?: string;
   noOpportunity?: boolean;
@@ -86,90 +88,45 @@ export async function generateAiIdeasAction(request: AiIdeaRequest): Promise<AiI
   } catch (error) { return { error: safeError(error), ok: false }; }
 }
 
-export async function prepareAiPostAction(value: unknown): Promise<PreparePostActionResult> {
+async function finishGeneration(
+  ownerId: string, request: AiPreparePostRequest | AiDraftRequest, recoverOnly: boolean,
+  generate: () => Promise<{ duplicate: boolean; runId: string }>,
+): Promise<PreparePostActionResult> {
+  try {
+    let saved = await applySavedGeneration(ownerId, request);
+    let recovered = !!saved;
+    if (!saved) {
+      if (recoverOnly !== false) throw new RecoveryUnavailable();
+      const result = await generate();
+      saved = await applySavedGeneration(ownerId, request, result.runId);
+      if (!saved) throw new RecoveryUnavailable();
+      recovered = result.duplicate;
+    }
+    revalidatePath("/ideas");
+    revalidatePath("/studio");
+    return { ...saved, recovered: recovered || saved.recovered, ok: true, state: await loadContentWorkspace(ownerId) };
+  } catch (error) {
+    if (error instanceof RecoveryUnavailable) return { ok: false, error: error.message };
+    if (error instanceof AiGenerationError && ["disabled", "budget_exhausted", "already_running", "invalid_request", "provider_timeout"].includes(error.code)) {
+      return { ok: false, error: safeError(error) };
+    }
+    return { ok: false, error: "The save could not be confirmed. Use Recover saved result to check again without another AI request." };
+  }
+}
+
+export async function prepareAiPostAction(value: unknown, recoverOnly = false): Promise<PreparePostActionResult> {
   const ownerId = await getRequiredOwnerId();
   try {
-    const { config, provider, store } = runtime();
-    const [evidence, creativeMemory] = await Promise.all([
-      listCreativeEvidence(16),
-      listCreativeMemory(ownerId, 30),
-    ]);
-    const generated = await preparePost({ config, creativeMemory, evidence, ownerId, provider, request: value, store });
-    if (generated.duplicate || !generated.output) {
-      return { error: "This Prepare a Post request was already processed. Reload the workspace to see its result.", ok: false };
-    }
-    if (!generated.output.worthPublishing || !generated.output.idea || !generated.output.draft || generated.output.selectedCandidateIndex === null) {
-      const suggestion = await getAiRunSuggestion(ownerId, generated.runId);
-      if (suggestion) await setAiSuggestionDecision({ feedback: generated.output.selectionRationale, ownerId, status: "rejected", suggestionId: suggestion.id });
-      return { message: generated.output.selectionRationale, noOpportunity: true, ok: true, state: await loadContentWorkspace(ownerId) };
-    }
-    const { draft: output, idea, selectionRationale } = generated.output;
-    const selectedCandidate = generated.output.candidates[generated.output.selectedCandidateIndex];
-    if (!selectedCandidate) return { error: "The selected creative opportunity was unavailable after validation.", ok: false };
-    const now = new Date().toISOString();
-    const ideaId = `idea-${generated.runId}`;
-    const draftId = `draft-${crypto.randomUUID()}`;
-    const ideaEvidence = evidence.filter((item) => idea.evidenceSourceItemIds.includes(item.id)).map(evidenceReference);
-    const draftEvidence = evidence.filter((item) => output.evidenceSourceItemIds.includes(item.id)).map(evidenceReference);
-    const needsReview = output.verificationStatus === "needs_review" || output.reviewFlags.length > 0 || output.mediaRecommendation.path !== "text_only";
-    await savePreparedContentPackage(ownerId, {
-      audience: idea.audience,
-      createdAt: now,
-      educationalObjective: idea.editorialPurpose,
-      engagementStyle: idea.engagementStyle,
-      evidence: ideaEvidence,
-      formatId: idea.formatId,
-      id: ideaId,
-      notes: [
-        `Prepared by the newsroom. ${idea.whyInteresting}`,
-        `Central premise: ${selectedCandidate.centralPremise}`,
-        `Selected premise: ${selectionRationale}`,
-        `Angle: ${idea.contentAngle}`,
-        `Creative approach: ${selectedCandidate.creativeApproach}`,
-        `Reader experience: ${selectedCandidate.readerExperience}`,
-        `Evidence basis: ${selectedCandidate.evidenceBasis}.`,
-        `Verification: ${idea.verificationStatus}.`,
-        ...selectedCandidate.editorialRisks.map((risk) => `Editorial risk: ${risk}`),
-        ...idea.reviewFlags,
-      ].filter(Boolean).join("\n"),
-      recordVersion: 1,
-      status: "drafted",
-      subject: idea.title,
-      technicalCategory: idea.technicalCategory,
-      updatedAt: now,
-    }, {
-      caption: output.caption,
-      createdAt: now,
-      evidence: draftEvidence,
-      explanation: output.explanation,
-      formatId: idea.formatId,
-      id: draftId,
-      ideaId,
-      imageAltText: output.mediaRecommendation.altText,
-      imagePrompt: output.mediaRecommendation.imagePrompt,
-      mediaPath: output.mediaRecommendation.path,
-      moderatorNotes: [
-        output.moderatorNotes,
-        `AI verification: ${output.verificationStatus}.`,
-        `Media decision: ${output.mediaRecommendation.rationale}`,
-        ...output.reviewFlags,
-      ].filter(Boolean).join("\n"),
-      pollOptions: output.pollOptions,
-      recordVersion: 1,
-      revisions: [],
-      status: needsReview ? "needs_review" : "ready_for_review",
-      threadPosts: output.threadPosts,
-      title: output.title,
-      updatedAt: now,
-      visual: output.visual,
+    const request = validatePreparePostRequest(value);
+    return await finishGeneration(ownerId, request, recoverOnly, async () => {
+      const { config, provider, store } = runtime();
+      const [evidence, creativeMemory] = await Promise.all([
+        listCreativeEvidence(16),
+        listCreativeMemory(ownerId, 30),
+      ]);
+      return preparePost({ config, creativeMemory, evidence, ownerId, provider, request, store });
     });
-    const suggestion = await getAiRunSuggestion(ownerId, generated.runId);
-    if (suggestion) await setAiSuggestionDecision({ acceptedDraftId: draftId, ownerId, status: "accepted", suggestionId: suggestion.id });
-    revalidatePath("/ideas"); revalidatePath("/studio");
-    return { draftId, mediaPath: output.mediaRecommendation.path, ok: true, state: await loadContentWorkspace(ownerId) };
-  } catch (error) {
-    return { error: safeError(error), ok: false };
-  }
+  } catch (error) { return { error: safeError(error), ok: false }; }
 }
 
 export async function reviewAiIdeaAction(suggestionId: string, decision: "accept" | "reject", feedback = ""): Promise<AiIdeaActionResult> {
@@ -211,47 +168,31 @@ export async function reviewAiIdeaAction(suggestionId: string, decision: "accept
   } catch { return { error: "The suggestion could not be reviewed safely.", ok: false }; }
 }
 
-export async function generateAiDraftAction(value: unknown): Promise<AiDraftActionResult> {
+export async function generateAiDraftAction(value: unknown, recoverOnly = false): Promise<AiDraftActionResult> {
   const ownerId = await getRequiredOwnerId();
   try {
     const request = validateDraftRequest(value);
-    const { config, provider, store } = runtime();
-    const state = await loadContentWorkspace(ownerId);
-    const draft = state.drafts.find((item) => item.id === request.draftId);
-    if (!draft || draft.recordVersion !== request.expectedVersion) return { error: "This draft changed in another session. Reload before generating.", ok: false };
-    const attachedIdea = draft.ideaId ? state.ideas.find((item) => item.id === draft.ideaId) ?? null : null;
-    const context = prepareDraftGenerationContext({ draft, idea: attachedIdea, intent: request.intent, requestedSubject: request.subject });
-    const { idea, subject } = context;
-    const evidenceIds = [...new Set([...draft.evidence, ...(idea?.evidence ?? [])].map((item) => item.id))];
-    const evidence = await listAiEvidence({ ids: evidenceIds, limit: 12 });
-    const existingContent = await listExistingContentSubjects(ownerId);
-    const generationDraft = context.draft;
-    const generated = await generateDraft({
-      angle: request.angle, config, draft: generationDraft, evidence, existingContent,
-      idempotencyKey: request.idempotencyKey, idea, intent: request.intent, ownerId, provider, store, subject,
+    if (typeof value !== "object" || !value || !("expectedVersion" in value) ||
+        value.expectedVersion !== request.expectedVersion || !Number.isSafeInteger(request.expectedVersion)) {
+      return { ok: false, error: "The original draft version is invalid. Check the saved draft before continuing." };
+    }
+    return await finishGeneration(ownerId, request, recoverOnly, async () => {
+      const { config, provider, store } = runtime();
+      const state = await loadContentWorkspace(ownerId);
+      const draft = state.drafts.find((item) => item.id === request.draftId);
+      if (!draft || draft.recordVersion !== request.expectedVersion) throw new RecoveryUnavailable();
+      const attachedIdea = draft.ideaId ? state.ideas.find((item) => item.id === draft.ideaId) ?? null : null;
+      const context = prepareDraftGenerationContext({ draft, idea: attachedIdea, intent: request.intent, requestedSubject: request.subject });
+      const { idea, subject } = context;
+      const evidenceIds = [...new Set([...draft.evidence, ...(idea?.evidence ?? [])].map((item) => item.id))];
+      const evidence = await listAiEvidence({ ids: evidenceIds, limit: 12 });
+      const existingContent = await listExistingContentSubjects(ownerId);
+      const generationDraft = context.draft;
+      return generateDraft({
+        originalRequest: request,
+        angle: request.angle, config, draft: generationDraft, evidence, existingContent,
+        idempotencyKey: request.idempotencyKey, idea, intent: request.intent, ownerId, provider, store, subject,
+      });
     });
-    if (generated.duplicate || !generated.output) return { error: "This draft-generation request was already processed. Reload the workspace to see its result.", ok: false };
-    const output = generated.output;
-    await saveContentDraft(ownerId, {
-      ...draft,
-      caption: output.caption,
-      evidence: evidence.filter((item) => output.evidenceSourceItemIds.includes(item.id)).map(evidenceReference),
-      explanation: output.explanation,
-      ideaId: request.intent === "new_subject" ? null : draft.ideaId,
-      imageAltText: output.mediaRecommendation.altText,
-      imagePrompt: output.mediaRecommendation.imagePrompt,
-      mediaPath: output.mediaRecommendation.path,
-      moderatorNotes: [output.moderatorNotes, `AI verification: ${output.verificationStatus}.`, ...output.reviewFlags].filter(Boolean).join("\n"),
-      pollOptions: output.pollOptions,
-      status: output.verificationStatus === "needs_review" || output.reviewFlags.length > 0 ? "needs_review" : "ready_for_review",
-      threadPosts: output.threadPosts,
-      title: output.title,
-      updatedAt: new Date().toISOString(),
-      visual: output.visual,
-    });
-    const suggestion = await getAiRunSuggestion(ownerId, generated.runId);
-    if (suggestion) await setAiSuggestionDecision({ acceptedDraftId: draft.id, ownerId, status: "accepted", suggestionId: suggestion.id });
-    revalidatePath("/ideas"); revalidatePath("/studio");
-    return { ok: true, state: await loadContentWorkspace(ownerId) };
   } catch (error) { return { error: safeError(error), ok: false }; }
 }

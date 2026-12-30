@@ -17,6 +17,8 @@ import {
   AiGenerationError,
   type AiCreativeMemory,
   type AiDraftOutput,
+  type AiDraftRequest,
+  type AiPreparePostRequest,
   type AiIdeaSuggestion,
   type AiPreparedPostOutput,
   type AiProviderRequest,
@@ -113,6 +115,22 @@ export async function generateIdeaBatch(input: Readonly<{
   }
 }
 
+// Bind a validated result to the original request without retaining prompts or
+// recomputing the run fingerprint from a later workspace or creative memory.
+export function generationBinding(
+  ownerId: string, runId: string, fingerprint: string, request: AiPreparePostRequest | AiDraftRequest,
+  evidence: ReadonlySet<string>, target: { createdAt: string; formatId?: string } | null, output: object,
+) {
+  // JSONB does not preserve object key order.
+  const canonical = JSON.stringify(output, (_, value: unknown) =>
+    value && typeof value === "object" && !Array.isArray(value)
+      ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)) : value);
+  return requestFingerprint({
+    operation: "draftId" in request ? "draft" : "prepare", ownerId, runId, fingerprint,
+    request, evidence: [...evidence].sort(), target, canonical,
+  });
+}
+
 export async function preparePost(input: Readonly<{
   config: AiRuntimeConfig;
   evidence: readonly AiResearchEvidence[];
@@ -182,7 +200,9 @@ export async function preparePost(input: Readonly<{
       text: true,
       ownerId: input.ownerId,
       runId: reservation.runId,
-      suggestions: [{ kind: "draft", payload: payload(output), verificationStatus: output.draft?.verificationStatus ?? "needs_review" }],
+      suggestions: [{ kind: "draft", payload: payload({
+        ...output, recoveryBinding: generationBinding(input.ownerId, reservation.runId, fingerprint, request, allowedEvidence, null, output),
+      }), verificationStatus: output.draft?.verificationStatus ?? "needs_review" }],
     });
     return { duplicate: false, output, runId: reservation.runId };
   } catch (error) {
@@ -206,6 +226,7 @@ export async function generateDraft(input: Readonly<{
   subject: string;
   existingContent: readonly string[];
   imageDescription?: string;
+  originalRequest?: AiDraftRequest;
 }>): Promise<Readonly<{ duplicate: boolean; output: AiDraftOutput | null; runId: string }>> {
   ensureEnabled(input.config);
   const evidence = input.evidence.slice(0, 12);
@@ -229,7 +250,11 @@ export async function generateDraft(input: Readonly<{
       text: true,
       ownerId: input.ownerId,
       runId: reservation.runId,
-      suggestions: [{ kind: "draft", payload: payload(output), verificationStatus: output.verificationStatus }],
+      suggestions: [{ kind: "draft", payload: payload(input.originalRequest ? {
+        ...output, originalFormat: input.draft.formatId,
+        recoveryBinding: generationBinding(input.ownerId, reservation.runId, fingerprint, input.originalRequest,
+          allowedEvidence, { createdAt: input.draft.createdAt, formatId: input.draft.formatId }, output),
+      } : output), verificationStatus: output.verificationStatus }],
     });
     return { duplicate: false, output, runId: reservation.runId };
   } catch (error) {
