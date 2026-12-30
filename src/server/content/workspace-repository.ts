@@ -38,10 +38,19 @@ function dimensions(visual: VisualSpecification) {
   return visual.aspect === "square" ? { width: 1080, height: 1080 } : { width: 1600, height: 900 };
 }
 
-export async function loadContentWorkspace(ownerId: string): Promise<ContentWorkspaceState> {
+export function isStudioDraftId(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 128 &&
+    /^(draft-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|starter-draft-[a-z0-9-]+)$/.test(value);
+}
+
+export async function loadContentWorkspace(ownerId: string, requestedDraftId?: string): Promise<ContentWorkspaceState> {
   return withDatabaseTransaction(async (db) => {
-  const ideaRows = await db.select().from(contentIdeas).where(eq(contentIdeas.ownerId, ownerId)).orderBy(desc(contentIdeas.updatedAt)).limit(100);
-  const draftRows = await db.select().from(contentDrafts).where(eq(contentDrafts.ownerId, ownerId)).orderBy(desc(contentDrafts.updatedAt)).limit(100);
+  // Keep an explicitly opened draft and its idea inside the bounded Studio lists.
+  const draftRows = await db.select().from(contentDrafts).where(eq(contentDrafts.ownerId, ownerId))
+    .orderBy(...(requestedDraftId ? [desc(eq(contentDrafts.id, requestedDraftId))] : []), desc(contentDrafts.updatedAt)).limit(100);
+  const ideaId = requestedDraftId ? draftRows.find(row => row.id === requestedDraftId)?.ideaId : null;
+  const ideaRows = await db.select().from(contentIdeas).where(eq(contentIdeas.ownerId, ownerId))
+    .orderBy(...(ideaId ? [desc(eq(contentIdeas.id, ideaId))] : []), desc(contentIdeas.updatedAt)).limit(100);
   const revisionRows = await db.select().from(contentDraftRevisions).where(eq(contentDraftRevisions.ownerId, ownerId)).orderBy(desc(contentDraftRevisions.createdAt)).limit(2000);
   const visualRows = await db.select().from(contentVisualSpecifications).where(eq(contentVisualSpecifications.ownerId, ownerId)).limit(100);
   const ideaEvidenceRows = await db.select({ parentId: contentIdeaSourceItems.ideaId, id: sourceItems.id, title: sourceItems.title, url: sourceItems.canonicalUrl, publishedAt: sourceItems.publishedAt, publisher: sources.name })
