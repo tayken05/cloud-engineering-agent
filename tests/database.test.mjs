@@ -124,12 +124,14 @@ test("migration history contains only reviewed additive schema entries", async (
     "0005_ai_content_generation",
     "0006_ai_visual_content",
     "0007_intelligent_newsroom",
+    "0008_creative_reference_storage",
   ]);
   for (const entry of journal.entries) {
     const migration = await readFile(new URL(`../drizzle/${entry.tag}.sql`, import.meta.url), "utf8");
     const statements = migration.split("--> statement-breakpoint").map((statement) => statement.trim()).filter(Boolean);
     assert.ok(statements.length > 0);
     for (const statement of statements) {
+      if (entry.idx === 8 && /^ALTER TABLE "creative_reference_(heads|revisions|reviews)" ENABLE ROW LEVEL SECURITY;$/.test(statement)) continue;
       assert.match(statement, /^(CREATE TYPE|CREATE TABLE|CREATE INDEX|CREATE UNIQUE INDEX|ALTER TYPE .* ADD VALUE|ALTER TABLE .* ADD (COLUMN|CONSTRAINT))/);
       assert.doesNotMatch(statement, /^(DROP|TRUNCATE|DELETE|INSERT|UPDATE)\b/);
       assert.doesNotMatch(statement, /neon_auth/i);

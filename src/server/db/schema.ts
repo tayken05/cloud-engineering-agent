@@ -717,3 +717,101 @@ export type NewContentDraftRow = typeof contentDrafts.$inferInsert;
 export type AiGenerationRunRow = typeof aiGenerationRuns.$inferSelect;
 export type AiContentSuggestionRow = typeof aiContentSuggestions.$inferSelect;
 export type ContentMediaAssetRow = typeof contentMediaAssets.$inferSelect;
+
+// Creative inspiration only. Later server code must authenticate the owner, run
+// inspectCreativeMaterial before retention and compute the canonical fingerprint.
+// Treat the grant and material as immutable except for retirement and erasure.
+// Every edit or renewed grant needs a new revision and fresh owner review.
+const referenceKey = () => ({
+  ownerId: varchar("owner_id", { length: 128 }).notNull(),
+  sourceId: varchar("source_id", { length: 128 }).notNull(),
+  revision: integer("revision").notNull(),
+});
+
+const referenceBinding = () => ({
+  ...referenceKey(),
+  project: varchar("project", { length: 16 }).notNull(),
+  purpose: varchar("purpose", { length: 32 }).notNull(),
+  policyRevision: integer("policy_revision").notNull(),
+  fingerprint: varchar("fingerprint", { length: 64 }).notNull(),
+  rights: varchar("rights", { length: 32 }).notNull(),
+  // Exact selector units, Unix milliseconds, end exclusive.
+  effectiveAt: bigint("effective_at", { mode: "number" }).notNull(),
+  expiresAt: bigint("expires_at", { mode: "number" }).notNull(),
+});
+
+export const creativeReferenceRevisions = pgTable("creative_reference_revisions", {
+  ...referenceBinding(),
+  text: varchar("text", { length: 4096 }),
+  reply: varchar("reply", { length: 4096 }),
+  caption: varchar("caption", { length: 4096 }),
+  ocr: varchar("ocr", { length: 4096 }),
+  metadata: varchar("metadata", { length: 4096 }),
+  suggestion: varchar("suggestion", { length: 4096 }),
+  quarantined: boolean("quarantined").default(true).notNull(),
+  revoked: boolean("revoked").default(false).notNull(),
+  deleted: boolean("deleted").default(false).notNull(),
+  ...auditColumns(),
+}, (t) => [
+  primaryKey({ name: "creative_revision_pk", columns: [t.ownerId, t.sourceId, t.revision] }),
+  unique("creative_revision_binding").on(t.ownerId, t.sourceId, t.revision, t.project, t.purpose,
+    t.policyRevision, t.fingerprint, t.rights, t.effectiveAt, t.expiresAt),
+  check("creative_revision_scope", sql`
+    ${t.ownerId} ~ '^[a-zA-Z0-9_:-]+$' AND ${t.sourceId} ~ '^[a-zA-Z0-9_:-]+$'
+    AND ${t.project} = 'cloud-x' AND ${t.purpose} = 'creative-inspiration'
+    AND ${t.policyRevision} > 0 AND ${t.revision} > 0 AND ${t.fingerprint} ~ '^[0-9a-f]{64}$'`),
+  check("creative_revision_grant", sql`
+    ${t.rights} = 'observation-only' AND ${t.effectiveAt} > 0
+    AND ${t.effectiveAt} < ${t.expiresAt} AND ${t.expiresAt} <= 8640000000000000`),
+  check("creative_revision_material", sql`
+    CASE WHEN ${t.revoked} OR ${t.deleted} THEN
+      num_nonnulls(${t.text}, ${t.reply}, ${t.caption}, ${t.ocr}, ${t.metadata}, ${t.suggestion}) = 0
+    ELSE
+      num_nonnulls(${t.text}, ${t.reply}, ${t.caption}, ${t.ocr}) > 0
+      AND char_length(concat(${t.text}, ${t.reply}, ${t.caption}, ${t.ocr}, ${t.metadata}, ${t.suggestion})) <= 8192
+    END`),
+  ...[t.text, t.reply, t.caption, t.ocr, t.metadata, t.suggestion].map((field) =>
+    check(`creative_revision_${field.name}_nonblank`, sql`${field} IS NULL OR ${field} ~ '[^[:space:]]'`)),
+]).enableRLS();
+
+// Lock the head and advance it monotonically in the same transaction as an
+// edit. Keep it pointing at the tombstone on removal. Never search backwards
+// for an approved revision. Invalidate derivatives and erase withdrawn material
+// across affected revisions, including when permissions expire.
+export const creativeReferenceHeads = pgTable("creative_reference_heads", {
+  ...referenceKey(),
+}, (t) => [
+  primaryKey({ name: "creative_head_pk", columns: [t.ownerId, t.sourceId] }),
+  foreignKey({
+    name: "creative_head_revision_fk",
+    columns: [t.ownerId, t.sourceId, t.revision],
+    foreignColumns: [creativeReferenceRevisions.ownerId, creativeReferenceRevisions.sourceId, creativeReferenceRevisions.revision],
+  }).onDelete("restrict"),
+]).enableRLS();
+
+// Only an authenticated owner decision may approve the exact current binding.
+// Recheck the live head, policy, grant, flags and material fingerprint through
+// selectCreativeReferences on every read. No cached approval or public policies.
+export const creativeReferenceReviews = pgTable("creative_reference_reviews", {
+  ...referenceBinding(),
+  decision: varchar("decision", { length: 16 }).notNull(),
+  observation: varchar("observation", { length: 32 }),
+  ...auditColumns(),
+}, (t) => [
+  primaryKey({ name: "creative_review_pk", columns: [t.ownerId, t.sourceId, t.revision] }),
+  foreignKey({
+    name: "creative_review_binding_fk",
+    columns: [t.ownerId, t.sourceId, t.revision, t.project, t.purpose, t.policyRevision,
+      t.fingerprint, t.rights, t.effectiveAt, t.expiresAt],
+    foreignColumns: [
+      creativeReferenceRevisions.ownerId, creativeReferenceRevisions.sourceId, creativeReferenceRevisions.revision,
+      creativeReferenceRevisions.project, creativeReferenceRevisions.purpose, creativeReferenceRevisions.policyRevision,
+      creativeReferenceRevisions.fingerprint, creativeReferenceRevisions.rights,
+      creativeReferenceRevisions.effectiveAt, creativeReferenceRevisions.expiresAt,
+    ],
+  }).onDelete("restrict"),
+  check("creative_review_decision", sql`
+    (${t.decision} = 'approved' AND ${t.observation} IS NOT NULL AND ${t.observation} IN
+      ('delayed_reveal', 'visual_contrast', 'rhythm_shift', 'callback', 'quiet_ending'))
+    OR (${t.decision} IN ('pending', 'rejected', 'withdrawn') AND ${t.observation} IS NULL)`),
+]).enableRLS();

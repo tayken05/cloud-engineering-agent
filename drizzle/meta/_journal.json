@@ -57,6 +57,13 @@
       "when": 1792180312761,
       "tag": "0007_intelligent_newsroom",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1798715536787,
+      "tag": "0008_creative_reference_storage",
+      "breakpoints": true
     }
   ]
 }
