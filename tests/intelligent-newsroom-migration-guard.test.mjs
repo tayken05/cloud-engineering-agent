@@ -6,7 +6,11 @@ import { validateIntelligentNewsroomMigration } from "../scripts/intelligent-new
 
 test("intelligent newsroom migration only adds reviewed editorial statuses", async () => {
   const [sql, journal] = await Promise.all([readFile("drizzle/0007_intelligent_newsroom.sql", "utf8"), readFile("drizzle/meta/_journal.json", "utf8").then(JSON.parse)]);
-  const result = validateIntelligentNewsroomMigration(sql, journal);
+  // 0008 is prepared only. The live runner must still reject the extended journal.
+  assert.equal(journal.entries.length, 9);
+  assert.equal(journal.entries[8].tag, "0008_creative_reference_storage");
+  assert.throws(() => validateIntelligentNewsroomMigration(sql, journal), /journal/);
+  const result = validateIntelligentNewsroomMigration(sql, { ...journal, entries: journal.entries.slice(0, 8) });
   assert.equal(result.statementCount, 3);
   assert.match(sql, /ADD VALUE 'needs_review'/);
   assert.match(sql, /ADD VALUE 'approved'/);
@@ -18,5 +22,5 @@ test("intelligent newsroom migration only adds reviewed editorial statuses", asy
 test("intelligent newsroom migration guard rejects altered artifacts", async () => {
   const [sql, journal] = await Promise.all([readFile("drizzle/0007_intelligent_newsroom.sql", "utf8"), readFile("drizzle/meta/_journal.json", "utf8").then(JSON.parse)]);
   assert.throws(() => validateIntelligentNewsroomMigration(`${sql}\nSELECT 1;`, journal), /checksum/);
-  assert.throws(() => validateIntelligentNewsroomMigration(sql, { ...journal, entries: journal.entries.slice(0, -1) }), /journal/);
+  assert.throws(() => validateIntelligentNewsroomMigration(sql, { ...journal, entries: journal.entries.slice(0, 7) }), /journal/);
 });
