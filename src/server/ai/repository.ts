@@ -3,6 +3,7 @@ import "server-only";
 import { and, desc, eq, gt, gte, inArray, isNull, ne, or, sql } from "drizzle-orm";
 
 import { AiGenerationError, type AiCreativeMemory, type AiIdeaSuggestion, type AiRunStore, type AiVerificationStatus } from "@/features/ai-content/types";
+import { validateIdeaSuggestions } from "@/features/ai-content/validation";
 import { selectVariedEvidence } from "@/features/ai-content/evidence-selection";
 import {
   aiContentSuggestions,
@@ -244,8 +245,80 @@ function noteLine(value: string, label: string): string {
   return line?.slice(label.length).trim() ?? "";
 }
 
+type MemoryTransaction = Parameters<Parameters<typeof withDatabaseTransaction>[0]>[0];
+
+async function recentIdeaFeedback(db: MemoryTransaction, ownerId: string, limit: number) {
+  const s = aiContentSuggestions;
+  const r = aiGenerationRuns;
+  const identifier = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+  const result: AiCreativeMemory[] = [];
+  const seen = new Set<string>();
+
+  // Only the owner review action rejects an idea_batch. Draft recovery can record
+  // a model pass in the same column, and editable draft notes have no actor.
+  // Page past invalid/duplicate rows before applying the memory budget.
+  const pageSize = 30;
+  for (let offset = 0; result.length < limit; offset += pageSize) {
+    const page = await db.select({
+      id: s.id, kind: s.kind, ownerId: s.ownerId, ordinal: s.ordinal, runId: s.runId,
+      editorialStatus: s.editorialStatus, editorialFeedback: s.editorialFeedback,
+      acceptedDraftId: s.acceptedDraftId, acceptedIdeaId: s.acceptedIdeaId,
+      payload: s.payload, verificationStatus: s.verificationStatus, updatedAt: s.updatedAt,
+      originId: r.id, runKind: r.kind, runOwnerId: r.ownerId, runStatus: r.status, requestedCount: r.requestedCount,
+    }).from(s).innerJoin(r, and(eq(s.runId, r.id), eq(s.ownerId, r.ownerId)))
+      .where(and(
+        eq(s.ownerId, ownerId), eq(r.ownerId, ownerId), eq(s.kind, "idea_batch"), eq(r.kind, "idea_batch"),
+        eq(r.status, "succeeded"), eq(s.editorialStatus, "rejected"), isNull(s.acceptedDraftId), isNull(s.acceptedIdeaId),
+        sql`btrim(${s.editorialFeedback}) <> ''`,
+      )).orderBy(desc(s.updatedAt), desc(s.id)).limit(pageSize).offset(offset);
+
+    for (const row of page) {
+      if (!identifier.test(row.id) || !identifier.test(row.runId) || row.ownerId !== ownerId || row.runOwnerId !== ownerId || row.runId !== row.originId ||
+          row.kind !== "idea_batch" || row.runKind !== "idea_batch" || row.runStatus !== "succeeded" ||
+          row.editorialStatus !== "rejected" || row.acceptedDraftId !== null || row.acceptedIdeaId !== null ||
+          !Number.isInteger(row.requestedCount) || row.requestedCount < 3 || row.requestedCount > 5 ||
+          !Number.isInteger(row.ordinal) || row.ordinal < 0 || row.ordinal >= row.requestedCount ||
+          !(row.updatedAt instanceof Date) || !Number.isFinite(row.updatedAt.getTime())) continue;
+      const feedback = text(row.editorialFeedback, 500);
+      if (!feedback || typeof row.editorialFeedback !== "string" || privateMemoryText(row.editorialFeedback, ownerId)) continue;
+      const payload = jsonRecord(row.payload);
+      if (!payload || !Array.isArray(payload.evidenceSourceItemIds) || payload.evidenceSourceItemIds.length > 12 ||
+          typeof payload.title !== "string" || payload.title.length > 300 ||
+          typeof payload.contentAngle !== "string" || payload.contentAngle.length > 1200) continue;
+      let idea: AiIdeaSuggestion;
+      try {
+        // Validate the stored shape only. No evidence or verification claims are sent.
+        [idea] = validateIdeaSuggestions({ ideas: [payload] }, new Set(payload.evidenceSourceItemIds), 1);
+      } catch (error) {
+        if (error instanceof AiGenerationError && error.code === "invalid_output") continue;
+        throw error;
+      }
+      if (idea.verificationStatus !== row.verificationStatus || Object.keys(payload).some(key => !Object.hasOwn(idea, key))) continue;
+      const title = idea.title;
+      const angle = idea.contentAngle.slice(0, 300);
+      if (privateMemoryText(title, ownerId) || privateMemoryText(idea.contentAngle, ownerId)) continue;
+      const key = JSON.stringify([title, angle, feedback]);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      result.push({
+        status: "rejected_idea", rejectedIdea: { title, angle }, feedback, updatedAt: row.updatedAt.toISOString(),
+        // A comment about an idea is not a previously written post or a hard duplicate veto.
+        subject: "", premise: "", hook: "", approach: "", formatId: "", mediaPath: "", visualConcept: "",
+      });
+      if (result.length === limit) break;
+    }
+    if (page.length < pageSize) break;
+  }
+  return result;
+}
+
+function privateMemoryText(value: string, ownerId: string) {
+  return value.includes(ownerId) ||
+    /[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}|\b(?:bearer\s+|(?:password|token|secret|api[_ -]?key)\s*[:=]|sk-[\w-]{12,}|gh[pousr]_[\w-]+|github_pat_\w+|AKIA[A-Z0-9]{16})|:\/\/[^/\s]+:[^/\s]+@/i.test(value);
+}
+
 export async function listCreativeMemory(ownerId: string, limit = 30): Promise<readonly AiCreativeMemory[]> {
-  const safeLimit = Math.min(30, Math.max(1, limit));
+  const safeLimit = Number.isFinite(limit) ? Math.min(30, Math.max(1, Math.trunc(limit))) : 30;
   return withDatabaseTransaction(async (db) => {
     const drafts = await db.select({
       caption: contentDrafts.caption,
@@ -253,7 +326,6 @@ export async function listCreativeMemory(ownerId: string, limit = 30): Promise<r
       id: contentDrafts.id,
       imagePrompt: contentDrafts.imagePrompt,
       mediaPath: contentDrafts.mediaPath,
-      moderatorNotes: contentDrafts.moderatorNotes,
       notes: contentIdeas.notes,
       status: contentDrafts.status,
       subject: contentIdeas.subject,
@@ -261,23 +333,28 @@ export async function listCreativeMemory(ownerId: string, limit = 30): Promise<r
       title: contentDrafts.title,
       updatedAt: contentDrafts.updatedAt,
     }).from(contentDrafts).leftJoin(contentIdeas, and(eq(contentDrafts.ideaId, contentIdeas.id), eq(contentDrafts.ownerId, contentIdeas.ownerId)))
-      .where(eq(contentDrafts.ownerId, ownerId)).orderBy(desc(contentDrafts.updatedAt)).limit(safeLimit);
-    const suggestions = await db.select({
+      .where(eq(contentDrafts.ownerId, ownerId)).orderBy(desc(contentDrafts.updatedAt), desc(contentDrafts.id)).limit(safeLimit);
+    const suggestions = drafts.length ? await db.select({
       acceptedDraftId: aiContentSuggestions.acceptedDraftId,
-      editorialFeedback: aiContentSuggestions.editorialFeedback,
       payload: aiContentSuggestions.payload,
-    }).from(aiContentSuggestions).where(eq(aiContentSuggestions.ownerId, ownerId)).orderBy(desc(aiContentSuggestions.updatedAt)).limit(60);
-    const suggestionByDraft = new Map(suggestions.filter((item) => item.acceptedDraftId).map((item) => [item.acceptedDraftId!, item]));
+    }).from(aiContentSuggestions).where(and(
+      eq(aiContentSuggestions.ownerId, ownerId), eq(aiContentSuggestions.kind, "draft"),
+      eq(aiContentSuggestions.editorialStatus, "accepted"),
+      inArray(aiContentSuggestions.acceptedDraftId, drafts.map(draft => draft.id)),
+    )).orderBy(desc(aiContentSuggestions.updatedAt), desc(aiContentSuggestions.id)).limit(60) : [];
+    const suggestionByDraft = new Map<string, typeof suggestions[number]>();
+    for (const item of suggestions) {
+      if (item.acceptedDraftId && !suggestionByDraft.has(item.acceptedDraftId)) suggestionByDraft.set(item.acceptedDraftId, item);
+    }
     const current: AiCreativeMemory[] = drafts.map((draft) => {
       const suggestion = suggestionByDraft.get(draft.id);
       const payload = jsonRecord(suggestion?.payload);
       const candidates = Array.isArray(payload?.candidates) ? payload.candidates : [];
       const selectedIndex = typeof payload?.selectedCandidateIndex === "number" ? Math.floor(payload.selectedCandidateIndex) : -1;
       const selected = jsonRecord(candidates[selectedIndex]);
-      const rejection = noteLine(draft.moderatorNotes, "Editorial rejection:");
       return {
         approach: text(selected?.creativeApproach, 240) || noteLine(draft.notes ?? "", "Angle:"),
-        feedback: rejection || text(suggestion?.editorialFeedback, 500),
+        feedback: "",
         formatId: draft.formatId,
         hook: (draft.threadPosts.find((post) => post.trim()) ?? draft.caption).slice(0, 280),
         mediaPath: draft.mediaPath,
@@ -292,9 +369,9 @@ export async function listCreativeMemory(ownerId: string, limit = 30): Promise<r
       createdAt: contentDraftRevisions.createdAt,
       draftId: contentDraftRevisions.draftId,
       snapshot: contentDraftRevisions.snapshot,
-    }).from(contentDraftRevisions).where(eq(contentDraftRevisions.ownerId, ownerId)).orderBy(desc(contentDraftRevisions.createdAt)).limit(12);
+    }).from(contentDraftRevisions).where(eq(contentDraftRevisions.ownerId, ownerId)).orderBy(desc(contentDraftRevisions.createdAt), desc(contentDraftRevisions.id)).limit(12);
     const draftById = new Map(drafts.map((draft) => [draft.id, draft]));
-    return [...current, ...revisions.flatMap((revision): AiCreativeMemory[] => {
+    const history = revisions.flatMap((revision): AiCreativeMemory[] => {
       const snapshot = jsonRecord(revision.snapshot);
       const parent = draftById.get(revision.draftId);
       if (!snapshot || !parent) return [];
@@ -302,16 +379,27 @@ export async function listCreativeMemory(ownerId: string, limit = 30): Promise<r
       return [{
         approach: "Earlier saved revision",
         feedback: "",
-        formatId: typeof snapshot.formatId === "string" ? snapshot.formatId as AiCreativeMemory["formatId"] : parent.formatId,
+        formatId: typeof snapshot.formatId === "string" ? snapshot.formatId as typeof parent.formatId : parent.formatId,
         hook: (threadPosts.find((post) => post.trim()) ?? text(snapshot.caption, 280)).slice(0, 280),
-        mediaPath: typeof snapshot.mediaPath === "string" ? snapshot.mediaPath as AiCreativeMemory["mediaPath"] : parent.mediaPath,
+        mediaPath: typeof snapshot.mediaPath === "string" ? snapshot.mediaPath as typeof parent.mediaPath : parent.mediaPath,
         premise: text(snapshot.title, 300) || parent.title,
         status: "revision",
         subject: parent.subject ?? parent.title,
         updatedAt: revision.createdAt.toISOString(),
         visualConcept: text(snapshot.imagePrompt, 300),
       }];
-    })].sort((left, right) => right.updatedAt.localeCompare(left.updatedAt)).slice(0, safeLimit);
+    });
+    const feedback = await recentIdeaFeedback(db, ownerId, safeLimit);
+    // Reserve one place per available source, then fill by recency. Stable ties
+    // follow source order and the timestamp/ID ordering of each query.
+    const safeHistory = (entry: AiCreativeMemory) => ![
+      entry.subject, entry.premise, entry.hook, entry.approach, entry.visualConcept,
+    ].some(value => privateMemoryText(value, ownerId));
+    const groups = [feedback, current.filter(safeHistory), history.filter(safeHistory)];
+    const newest = (a: AiCreativeMemory, b: AiCreativeMemory) => b.updatedAt.localeCompare(a.updatedAt);
+    const first = groups.flatMap(group => group.slice(0, 1));
+    const rest = groups.flatMap(group => group.slice(1)).sort(newest);
+    return [...first, ...rest].slice(0, safeLimit).sort(newest);
   });
 }
 
