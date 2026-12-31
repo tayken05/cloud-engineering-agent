@@ -16,7 +16,8 @@ import { readCreativeReferenceTechniques } from "../src/server/ai/creative-refer
 import { inspectCreativeMaterial } from "../src/server/ai/creative-references.ts";
 
 const env = process.env;
-const persistence = env.GITHUB_REF === "refs/heads/feature/cx-022-reference-decision-persistence";
+const reconciliation = env.GITHUB_REF === "refs/heads/feature/cx-023-reference-decision-reconciliation";
+const persistence = reconciliation || env.GITHUB_REF === "refs/heads/feature/cx-022-reference-decision-persistence";
 const migration = "drizzle/0008_creative_reference_storage.sql";
 const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
 
@@ -268,7 +269,7 @@ test("CX-020 PostgreSQL snapshot", { skip: !enabled, timeout: 105000 }, async (t
       // independently observes the lock and commits.
       const { testPersistence } = await import("./cx-022-reference-integration.mjs");
       await withSessions(async (rival) => {
-        await testPersistence(t, { read, write, rival, seed, check, until });
+        await testPersistence(t, { read, write, rival, seed, check, until, reconciliation });
       }, token);
     }
   }, token);

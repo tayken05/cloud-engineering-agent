@@ -42,7 +42,7 @@ async function waitForHeadLock(holder, pid) {
   assert.fail("second backend did not wait on the current head");
 }
 
-export async function testPersistence(t, { read, write, rival, seed, check, until }) {
+export async function testPersistence(t, { read, write, rival, seed, check, until, reconciliation }) {
   const [[pid]] = await rival("SELECT pg_backend_pid()");
   const [[first]] = await write("SELECT pg_backend_pid()");
   const [[observer]] = await read("SELECT pg_backend_pid()");
@@ -151,4 +151,11 @@ export async function testPersistence(t, { read, write, rival, seed, check, unti
     await persisted(id, []);
     await check(read, id, [], 1);
   });
+
+  if (reconciliation) {
+    const { testReconciliation } = await import("./cx-023-reference-integration.mjs");
+    await testReconciliation(t, {
+      read, write, rival, seed, check, save, transaction, authority, request, persisted,
+    });
+  }
 }
