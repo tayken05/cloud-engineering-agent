@@ -1,0 +1,70 @@
+name: CX-020 reference integration
+on:
+  push:
+    branches: [feature/cx-020-actions-reference-integration]
+
+permissions:
+  contents: read
+
+jobs:
+  snapshot:
+    if: github.repository == 'tayken05/cloud-engineering-agent' && github.ref == 'refs/heads/feature/cx-020-actions-reference-integration'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Verify checkout and install locked dependencies
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          node --version
+          npm --version
+          python3 --version
+          python3 -I -c 'import ctypes; print("libpq", ctypes.CDLL("libpq.so.5").PQlibVersion())'
+          npm ci --ignore-scripts --no-audit --no-fund
+      # Start the job's service here so credentials are random, never in YAML
+      # or command arguments, and removal can be checked before the job exits.
+      - name: PostgreSQL integration and verified disposal
+        timeout-minutes: 6
+        shell: bash
+        env:
+          CX020_OPT_IN: hosted-only
+          CX020_ENDPOINT: 127.0.0.1:55432
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          export POSTGRES_PASSWORD="$(openssl rand -hex 32)"
+          test "${#POSTGRES_PASSWORD}" = 64
+          image=postgres:16.16-bookworm@sha256:13549a9e842d6c688c77087e518976f54fa998fb961eeb642e9f86ff0af27caa
+          cid=$(docker create --publish 127.0.0.1:55432:5432 \
+            --tmpfs /var/lib/postgresql/data:rw,nosuid,nodev,size=512m \
+            -e POSTGRES_USER=cx_fixture -e POSTGRES_DB=cx_snapshot -e POSTGRES_PASSWORD \
+            -e POSTGRES_HOST_AUTH_METHOD=scram-sha-256 \
+            -e 'POSTGRES_INITDB_ARGS=--auth-local=scram-sha-256 --auth-host=scram-sha-256' \
+            --health-cmd='pg_isready -h 127.0.0.1 -p 5432 -U cx_fixture -d cx_snapshot -t 2' \
+            --health-interval=2s --health-timeout=3s --health-retries=20 "$image")
+          cleanup() {
+            unset POSTGRES_PASSWORD
+            docker rm -fv "$cid" >/dev/null || exit 1
+            remaining=$(docker ps -aq --no-trunc --filter "id=$cid") || exit 1
+            test -z "$remaining" || exit 1
+            echo "CX-020 service removed and absence verified (tmpfs data)"
+          }
+          trap cleanup EXIT
+          docker start "$cid" >/dev/null
+          for attempt in {1..45}; do
+            status=$(docker inspect -f '{{.State.Health.Status}}' "$cid")
+            if [[ "$status" == healthy ]]; then break; fi
+            sleep 2
+          done
+          test "$status" = healthy
+          test "$(docker port "$cid" 5432/tcp)" = "$CX020_ENDPOINT"
+          timeout 120s node --conditions=react-server --test --test-reporter=tap tests/cx-020-reference-integration.mjs
