@@ -8,7 +8,7 @@ import type { EvidenceOption } from "@/features/content-studio/content-types";
 import { getSection } from "@/lib/workspace";
 import { listContentEvidence } from "@/server/content/list-content-evidence";
 import { requireOwnerPage } from "@/server/auth/owner";
-import { loadContentWorkspace } from "@/server/content/workspace-repository";
+import { isStudioDraftId, loadContentWorkspace } from "@/server/content/workspace-repository";
 import { getOwnerAiStatus } from "@/server/ai/status";
 import { getAiImagePublicStatus } from "@/server/ai/image-config";
 import { listContentMediaAssets } from "@/server/content/media-repository";
@@ -21,15 +21,19 @@ export default async function Page({ searchParams }: { searchParams: Promise<{ d
   const ownerId = await requireOwnerPage("/studio");
   const section = getSection("/studio");
   const draftParam = (await searchParams).draft;
-  const initialDraftId = typeof draftParam === "string" && /^draft-[0-9a-f-]{36}$|^starter-draft-[a-z0-9-]+$/.test(draftParam)
-    ? draftParam.slice(0, 128)
-    : undefined;
+  const initialDraftId = isStudioDraftId(draftParam) ? draftParam : undefined;
+  if (draftParam !== undefined && !initialDraftId) {
+    return <PageLayout title={section.title} description={section.description} eyebrow={section.group}>
+      <OwnerSessionBar />
+      <p role="alert">This draft link is invalid. Reopen the draft from Ideas.</p>
+    </PageLayout>;
+  }
   const [evidenceResult, initialState, aiStatus, mediaAssets] = await Promise.all([
     listContentEvidence().then((value) => ({ options: [...value] as readonly EvidenceOption[], unavailable: false })).catch(() => {
       console.error("[content-studio] Optional publisher evidence could not be loaded.");
       return { options: [] as readonly EvidenceOption[], unavailable: true };
     }),
-    loadContentWorkspace(ownerId),
+    loadContentWorkspace(ownerId, initialDraftId),
     getOwnerAiStatus(ownerId),
     listContentMediaAssets(ownerId),
   ]);

@@ -130,10 +130,9 @@ export function ContentStudioWorkspace({
   const pending = useSyncExternalStore(subscribePending, pendingRequest, () => null);
   const allowRecommendedImage = useSyncExternalStore(subscribeImageApproval, readImageApproval, () => false);
 
-  const storedDraft = workspace.state?.drafts.find((draft) => draft.id === selectedId)
-    ?? workspace.state?.drafts.find((draft) => draft.id === initialDraftId)
-    ?? workspace.state?.drafts[0]
-    ?? null;
+  const storedDraft = selectedId
+    ? workspace.state.drafts.find((draft) => draft.id === selectedId) ?? null
+    : workspace.state.drafts[0] ?? null;
   const editing = storedDraft ? draftEdits[storedDraft.id] ?? storedDraft : null;
   const selectedIdea = editing?.ideaId ? workspace.state.ideas.find((idea) => idea.id === editing.ideaId) ?? null : null;
 
@@ -475,6 +474,15 @@ export function ContentStudioWorkspace({
       <aside className="operator-notice"><div><strong>Persistent private drafting</strong><p>Saves complete on the server before confirmation. Version checks prevent a second browser session from silently replacing a newer draft.</p></div><span className="status-chip status-safe">Human review required</span></aside>
       {workspace.storageError ? <p className="studio-alert" role="alert">{workspace.storageError}</p> : null}
 
+      {selectedId && !editing ? (
+        <p className="studio-alert" role="alert">This draft is unavailable. Choose another saved draft below.</p>
+      ) : selectedIdea && !hasFinishedCopy ? (
+        <div className="studio-state" role="status">
+          <strong>Saved idea · {selectedIdea.subject}</strong>
+          <p>No finished copy yet. Write the post in the draft editor below, check the sources and save the draft. Human review is required before publishing.</p>
+        </div>
+      ) : null}
+
       <section className="studio-panel newsroom-command" aria-labelledby="prepare-post-heading">
         <div className="studio-panel-heading">
           <div><p className="eyebrow">Intelligent Cloud Newsroom</p><h2 id="prepare-post-heading">Prepare one complete post</h2></div>
@@ -540,7 +548,7 @@ export function ContentStudioWorkspace({
           </div>
         </details>
         <p className="field-note" aria-live="polite">{feedback || `Saved version ${editing.recordVersion}. Last updated ${formatDate(editing.updatedAt)}.`}</p>
-      </section> : <div className="studio-state newsroom-empty"><strong>No prepared post selected</strong><p>Use Prepare a Post above. The finished result will appear here without a manual setup form.</p></div>}
+      </section> : selectedIdea || selectedId && !editing ? null : <div className="studio-state newsroom-empty"><strong>No prepared post selected</strong><p>Use Prepare a Post above. The finished result will appear here without a manual setup form.</p></div>}
 
       <details className="manual-workspace" open={!hasFinishedCopy}>
         <summary>Manual drafting and advanced tools</summary>
@@ -549,6 +557,7 @@ export function ContentStudioWorkspace({
       <section className="draft-toolbar" aria-label="Draft selection">
         <label>Working draft
           <select value={editing?.id ?? ""} onChange={(event) => selectDraft(event.target.value)}>
+            {!editing ? <option value="">Choose a draft</option> : null}
             {workspace.state.drafts.map((draft) => <option key={draft.id} value={draft.id}>{draft.title || "Untitled draft"} · {formatName(draft.status)}</option>)}
           </select>
         </label>

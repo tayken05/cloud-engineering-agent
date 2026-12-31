@@ -4,11 +4,11 @@ import { revalidatePath } from "next/cache";
 
 import { generateDraft, generateIdeaBatch, preparePost } from "@/features/ai-content/service";
 import { prepareDraftGenerationContext } from "@/features/ai-content/draft-context";
-import { AiGenerationError, type AiDraftRequest, type AiPreparePostRequest, type AiIdeaRequest, type AiPublicStatus, type AiResearchEvidence } from "@/features/ai-content/types";
-import { validateDraftRequest, validateIdeaSuggestions, validatePreparePostRequest } from "@/features/ai-content/validation";
-import type { ContentWorkspaceState, EvidenceReference } from "@/features/content-studio/content-types";
+import { AiGenerationError, type AiDraftRequest, type AiPreparePostRequest, type AiIdeaRequest, type AiPublicStatus } from "@/features/ai-content/types";
+import { validateDraftRequest, validatePreparePostRequest } from "@/features/ai-content/validation";
+import type { ContentWorkspaceState } from "@/features/content-studio/content-types";
 import { getRequiredOwnerId } from "@/server/auth/owner";
-import { loadContentWorkspace, saveContentIdea } from "@/server/content/workspace-repository";
+import { loadContentWorkspace } from "@/server/content/workspace-repository";
 import { readAiRuntimeConfig, readOpenAiApiKey } from "./config";
 import { createOpenAiProvider } from "./openai-provider";
 import {
@@ -23,9 +23,11 @@ import {
   type AiSuggestionView,
 } from "./repository";
 import { applySavedGeneration, RecoveryUnavailable } from "./draft-recovery";
+import { IdeaUnavailable, resolveIdeaDraft } from "./idea-acceptance";
 import { getOwnerAiStatus } from "./status";
 
 export type AiIdeaActionResult = Readonly<{
+  draftId?: string;
   error?: string;
   ok: boolean;
   suggestions?: readonly AiSuggestionView[];
@@ -65,10 +67,6 @@ function runtime() {
   const config = readAiRuntimeConfig();
   if (!config.enabled || config.monthlyBudgetMicrousd <= 0) throw new AiGenerationError(config.enabled ? "budget_exhausted" : "disabled", "AI generation is unavailable.");
   return { config, provider: createOpenAiProvider(config, readOpenAiApiKey()), store: new PostgresAiRunStore() };
-}
-
-function evidenceReference(item: AiResearchEvidence): EvidenceReference {
-  return { id: item.id, publishedAt: item.publishedAt, publisher: item.publisher, title: item.title, url: item.url, verificationLabel: "publisher_record" };
 }
 
 export async function getAiWorkspaceStatus(): Promise<AiPublicStatus> {
@@ -129,43 +127,30 @@ export async function prepareAiPostAction(value: unknown, recoverOnly = false): 
   } catch (error) { return { error: safeError(error), ok: false }; }
 }
 
-export async function reviewAiIdeaAction(suggestionId: string, decision: "accept" | "reject", feedback = ""): Promise<AiIdeaActionResult> {
+export async function reviewAiIdeaAction(suggestionId: string, decision: "accept" | "reject" | "open", feedback = ""): Promise<AiIdeaActionResult> {
   const ownerId = await getRequiredOwnerId();
-  if (!/^[0-9a-f-]{36}$/i.test(suggestionId) || !["accept", "reject"].includes(decision) || feedback.length > 2000) return { error: "The editorial decision is invalid.", ok: false };
+  if (typeof suggestionId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(suggestionId) ||
+      !["accept", "reject", "open"].includes(decision) || typeof feedback !== "string" || feedback.length > 2000) {
+    return { error: "The editorial decision is invalid.", ok: false };
+  }
   try {
-    const row = await getAiSuggestion(ownerId, suggestionId);
-    if (!row || row.kind !== "idea_batch" || row.editorialStatus !== "proposed") throw new Error("Suggestion unavailable");
     if (decision === "reject") {
+      const row = await getAiSuggestion(ownerId, suggestionId);
+      if (!row || row.kind !== "idea_batch" || row.editorialStatus !== "proposed" || row.acceptedIdeaId || row.acceptedDraftId) throw new IdeaUnavailable();
       await setAiSuggestionDecision({ feedback, ownerId, status: "rejected", suggestionId });
-    } else {
-      const raw = row.payload as { evidenceSourceItemIds?: unknown };
-      const ids = Array.isArray(raw.evidenceSourceItemIds) ? raw.evidenceSourceItemIds.filter((id): id is string => typeof id === "string") : [];
-      const evidence = await listAiEvidence({ ids, limit: 12 });
-      const suggestion = validateIdeaSuggestions({ ideas: [row.payload] }, new Set(evidence.map((item) => item.id)), 1)[0];
-      if (!suggestion) throw new Error("Suggestion unavailable");
-      const now = new Date().toISOString();
-      const ideaId = `idea-${suggestionId}`;
-      const series = suggestion.seriesKey ? `Series: ${suggestion.seriesKey}${suggestion.seriesPosition ? ` · episode ${suggestion.seriesPosition}` : ""}.` : "";
-      await saveContentIdea(ownerId, {
-        audience: suggestion.audience,
-        createdAt: now,
-        educationalObjective: suggestion.educationalObjective,
-        engagementStyle: suggestion.engagementStyle,
-        evidence: evidence.map(evidenceReference),
-        formatId: suggestion.formatId,
-        id: ideaId,
-        notes: [`AI-assisted proposal. ${suggestion.whyUseful}`, `Angle: ${suggestion.contentAngle}`, `Verification: ${suggestion.verificationStatus}.`, series, ...suggestion.reviewFlags].filter(Boolean).join("\n"),
-        recordVersion: 1,
-        status: "approved",
-        subject: suggestion.title,
-        technicalCategory: suggestion.technicalCategory,
-        updatedAt: now,
-      });
-      await setAiSuggestionDecision({ acceptedIdeaId: ideaId, feedback, ownerId, status: "accepted", suggestionId });
+      revalidatePath("/ideas");
+      return { ok: true };
     }
-    revalidatePath("/ideas"); revalidatePath("/studio");
-    return { ok: true, suggestions: await listAiIdeaSuggestions(ownerId) };
-  } catch { return { error: "The suggestion could not be reviewed safely.", ok: false }; }
+    const draftId = await resolveIdeaDraft(ownerId, suggestionId, decision, feedback);
+    if (decision === "accept") {
+      revalidatePath("/ideas");
+      revalidatePath("/studio");
+    }
+    return { ok: true, draftId };
+  } catch (error) {
+    if (error instanceof IdeaUnavailable) return { error: "This proposal or its linked draft is unavailable. Check the latest decision in Ideas.", ok: false };
+    return { error: "Could not confirm the decision. Retry or reopen the saved draft from Ideas.", ok: false };
+  }
 }
 
 export async function generateAiDraftAction(value: unknown, recoverOnly = false): Promise<AiDraftActionResult> {
