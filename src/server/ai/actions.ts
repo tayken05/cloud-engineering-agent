@@ -9,6 +9,8 @@ import { validateDraftRequest, validatePreparePostRequest } from "@/features/ai-
 import type { ContentWorkspaceState } from "@/features/content-studio/content-types";
 import { getRequiredOwnerId } from "@/server/auth/owner";
 import { loadContentWorkspace } from "@/server/content/workspace-repository";
+import { readCurrentCreativeReferences } from "./creative-reference-reader";
+import { selectCreativeReferences } from "./creative-references";
 import { readAiRuntimeConfig, readOpenAiApiKey } from "./config";
 import { createOpenAiProvider } from "./openai-provider";
 import {
@@ -118,11 +120,12 @@ export async function prepareAiPostAction(value: unknown, recoverOnly = false): 
     const request = validatePreparePostRequest(value);
     return await finishGeneration(ownerId, request, recoverOnly, async () => {
       const { config, provider, store } = runtime();
-      const [evidence, creativeMemory] = await Promise.all([
+      const [evidence, creativeMemory, techniques] = await Promise.all([
         listCreativeEvidence(16),
         listCreativeMemory(ownerId, 30),
+        selectCreativeReferences(ownerId, readCurrentCreativeReferences),
       ]);
-      return preparePost({ config, creativeMemory, evidence, ownerId, provider, request, store });
+      return preparePost({ config, creativeMemory, evidence, ownerId, provider, request, store, techniques });
     });
   } catch (error) { return { error: safeError(error), ok: false }; }
 }
