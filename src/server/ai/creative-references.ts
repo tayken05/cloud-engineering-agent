@@ -3,8 +3,9 @@ import "server-only";
 import { createHash } from "node:crypto";
 import { isProxy } from "node:util/types";
 
-const techniques = ["delayed_reveal", "visual_contrast", "rhythm_shift", "callback", "quiet_ending"] as const;
-export type CreativeObservation = (typeof techniques)[number];
+import { creativeTechnique, type CreativeObservation } from "../../features/ai-content/creative-techniques.ts";
+
+export type { CreativeObservation };
 
 const channels = ["text", "reply", "caption", "ocr", "metadata", "suggestion"] as const;
 type Intake = { state: "held" } | { state: "review_required"; fingerprint: string };
@@ -145,7 +146,7 @@ export async function selectCreativeReferences(
       now >= expiresAt
     )
       continue;
-    const observation = techniques.find((label) => label === review.observation);
+    const observation = creativeTechnique(review.observation);
     if (!observation) continue;
     const intake = inspectCreativeMaterial(source.material);
     if (intake.state !== "review_required" || review.fingerprint !== intake.fingerprint) continue;

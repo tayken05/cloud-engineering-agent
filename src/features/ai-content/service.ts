@@ -1,4 +1,5 @@
 import type { ContentDraft, ContentIdea } from "../content-studio/content-types.ts";
+import { optionalTechniques, type CreativeObservation } from "./creative-techniques.ts";
 import { draftInput, draftInstructions, ideaInput, ideaInstructions, preparePostInput, preparePostInstructions } from "./prompts.ts";
 import {
   draftOutputSchema,
@@ -135,6 +136,7 @@ export async function preparePost(input: Readonly<{
   config: AiRuntimeConfig;
   evidence: readonly AiResearchEvidence[];
   creativeMemory: readonly AiCreativeMemory[];
+  techniques?: readonly CreativeObservation[];
   ownerId: string;
   provider: AiTextProvider;
   request: unknown;
@@ -144,11 +146,17 @@ export async function preparePost(input: Readonly<{
   const request = validatePreparePostRequest(input.request);
   const evidence = input.evidence.slice(0, 20);
   const allowedEvidence = new Set(evidence.map((item) => item.id));
-  const instructions = preparePostInstructions();
-  const providerInput = preparePostInput(request.direction, evidence, input.creativeMemory);
+  const labels = optionalTechniques(input.techniques);
+  const instructions = preparePostInstructions(labels.length > 0);
+  const providerInput = preparePostInput(request.direction, evidence, input.creativeMemory, labels);
   const schema = preparedPostOutputSchema();
   const reservationMicrousd = reserveText(input.config, instructions, providerInput, schema, PREPARED_POST_MAX_OUTPUT_TOKENS);
-  const fingerprint = requestFingerprint({ direction: request.direction, evidenceIds: [...allowedEvidence].sort(), memory: input.creativeMemory.slice(0, 30) });
+  const fingerprint = requestFingerprint({
+    direction: request.direction,
+    evidenceIds: [...allowedEvidence].sort(),
+    memory: input.creativeMemory.slice(0, 30),
+    ...(labels.length ? { optionalCreativeTechniques: labels } : {}),
+  });
   const reservation = await input.store.begin({
     evidenceIds: [...allowedEvidence], fingerprint, idempotencyKey: request.idempotencyKey,
     kind: "draft", model: input.provider.model, monthlyBudgetMicrousd: input.config.monthlyBudgetMicrousd,
