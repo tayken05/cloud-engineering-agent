@@ -69,7 +69,7 @@ export function validateCreativeReferenceDecision(
     row.ownerId !== authenticatedOwnerId || !identifier(sourceId) || !positiveInt(revision) ||
     key.some((field) => head[field] !== row[field]) ||
     row.project !== "cloud-x" || row.purpose !== "creative-inspiration" ||
-    row.policyRevision !== policyRevision || row.rights !== "observation-only" ||
+    !positiveInt(row.policyRevision) || row.rights !== "observation-only" ||
     typeof fingerprint !== "string" || !/^[0-9a-f]{64}$/.test(fingerprint) ||
     !timestamp(effectiveAt) || !timestamp(expiresAt) || expiresAt <= effectiveAt ||
     binding.some((field) => proposed[field] !== row[field])
@@ -79,17 +79,18 @@ export function validateCreativeReferenceDecision(
     return null;
 
   const grant = {
-    ownerId: authenticatedOwnerId, sourceId, revision, policyRevision, fingerprint, effectiveAt, expiresAt,
+    ownerId: authenticatedOwnerId, sourceId, revision, policyRevision: row.policyRevision, fingerprint, effectiveAt, expiresAt,
     project: "cloud-x", purpose: "creative-inspiration", rights: "observation-only",
   } as const;
 
-  // Do not make removal of authority depend on continuing eligibility.
+  // Withdraw the original grant even after a policy change or expiry.
   if (proposed.decision === "withdrawn") {
     if (proposed.observation !== null || review?.decision !== "approved" || !creativeTechnique(review.observation))
       return null;
     return { ...grant, decision: "withdrawn", observation: null };
   }
 
+  if (row.policyRevision !== policyRevision) return null;
   if (review !== null && (review.decision !== "pending" || review.observation !== null)) return null;
   if (proposed.decision === "rejected" && proposed.observation === null)
     return { ...grant, decision: "rejected", observation: null };

@@ -91,6 +91,48 @@ test("withdrawal removes the label and a replay cannot restore it", async () => 
   assert.deepEqual(await select(current), []);
 });
 
+test("withdrawal retains the approved policy and survives rollback and approval replay", async () => {
+  const { current, approve, withdraw } = fixture();
+  current.review = validate(current, approve);
+  assert.deepEqual(await select(current), ["callback"]);
+  assert.deepEqual(await selectCurrentCreativeTechniques(owner, 4, now, [current]), []);
+
+  const result = validateCreativeReferenceDecision(owner, 4, now, current, withdraw);
+  assert.deepEqual(result, withdraw);
+  current.review = result;
+  for (const policy of [4, 3]) {
+    assert.equal(validateCreativeReferenceDecision(owner, policy, now, current, structuredClone(approve)), null);
+    assert.equal(validateCreativeReferenceDecision(owner, policy, now, current, withdraw), null);
+    assert.deepEqual(await selectCurrentCreativeTechniques(owner, policy, now, [current]), []);
+  }
+});
+
+test("a policy change permits only the owner's exact withdrawal", () => {
+  const { current, approve, reject, withdraw } = fixture();
+  const decide = (proposal) => validateCreativeReferenceDecision(owner, 4, now, current, proposal);
+  for (const proposal of [approve, reject, withdraw]) assert.equal(decide(proposal), null);
+  current.review = validate(current, approve);
+  for (const actor of [null, "other-owner"])
+    assert.equal(validateCreativeReferenceDecision(actor, 4, now, current, withdraw), null);
+  for (const mismatch of [{ policyRevision: 4 }, { revision: 2 }, { ownerId: "other-owner" }, { fingerprint: "0".repeat(64) }]) {
+    assert.equal(decide({ ...withdraw, ...mismatch }), null);
+    const stale = { ...current, review: { ...approve, ...mismatch } };
+    assert.equal(validateCreativeReferenceDecision(owner, 4, now, stale, withdraw), null);
+  }
+  assert.equal(decide({ ...withdraw, observation: "callback" }), null);
+  assert.equal(validateCreativeReferenceDecision(owner, 0, now, current, withdraw), null);
+  assert.deepEqual(decide(withdraw), withdraw);
+});
+
+test("an invalid stored policy cannot be withdrawn even when all bindings agree", () => {
+  for (const policyRevision of [0, -1, 1.5, "3", 2147483648]) {
+    const { current, approve, withdraw } = fixture();
+    current.revision.policyRevision = policyRevision;
+    current.review = { ...approve, policyRevision };
+    assert.equal(validate(current, { ...withdraw, policyRevision }), null);
+  }
+});
+
 test("the complete binding must match both the proposal and the stored decision", () => {
   const { current, approve, withdraw } = fixture();
   for (const [field, value] of Object.entries({
