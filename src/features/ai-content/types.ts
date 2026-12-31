@@ -39,17 +39,29 @@ export type AiResearchEvidence = Readonly<{
 }>;
 
 export type AiCreativeMemory = Readonly<{
-  approach: string;
   feedback: string;
+  updatedAt: string;
+} & ({
+  rejectedIdea?: never;
+  approach: string;
   formatId: ContentFormatId;
   hook: string;
   mediaPath: ContentMediaPath;
   premise: string;
   status: string;
   subject: string;
-  updatedAt: string;
   visualConcept: string;
-}>;
+} | {
+  status: "rejected_idea";
+  rejectedIdea: { title: string; angle: string };
+  subject: "";
+  premise: "";
+  hook: "";
+  approach: "";
+  formatId: "";
+  mediaPath: "";
+  visualConcept: "";
+})>;
 
 export type AiCreativeCandidate = Readonly<{
   centralPremise: string;
