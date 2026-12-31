@@ -16,6 +16,7 @@ import { readCreativeReferenceTechniques } from "../src/server/ai/creative-refer
 import { inspectCreativeMaterial } from "../src/server/ai/creative-references.ts";
 
 const env = process.env;
+const persistence = env.GITHUB_REF === "refs/heads/feature/cx-022-reference-decision-persistence";
 const migration = "drizzle/0008_creative_reference_storage.sql";
 const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
 
@@ -25,7 +26,7 @@ function preflight() {
   assert.equal(env.GITHUB_EVENT_NAME, "push");
   assert.equal(env.GITHUB_JOB, "snapshot");
   assert.equal(env.GITHUB_REPOSITORY, "tayken05/cloud-engineering-agent");
-  assert.equal(env.GITHUB_REF, "refs/heads/feature/cx-020-actions-reference-integration");
+  if (!persistence) assert.equal(env.GITHUB_REF, "refs/heads/feature/cx-020-actions-reference-integration");
   assert.equal(env.CX020_ENDPOINT, "127.0.0.1:55432");
   assert.ok(/^[a-f0-9]{64}$/.test(env.POSTGRES_PASSWORD ?? ""));
   assert.equal(git("rev-parse", "HEAD"), env.GITHUB_SHA);
@@ -40,15 +41,14 @@ function preflight() {
 
 // Requests are sequential, with two independent backend sessions. The bridge
 // receives neither the runner environment nor connection strings from callers.
-async function withSessions(work) {
+async function withSessions(work, token) {
   const child = spawn("/usr/bin/python3", ["-I", "-B", "-u", "tests/cx-020-libpq.py"], {
     env: { CX020_BRIDGE: "hosted", RUNNER_ENVIRONMENT: env.RUNNER_ENVIRONMENT,
       GITHUB_REPOSITORY: env.GITHUB_REPOSITORY, GITHUB_REF: env.GITHUB_REF, CX020_ENDPOINT: env.CX020_ENDPOINT }, stdio: ["pipe", "pipe", "ignore"], timeout: 90000,
   });
   const closed = once(child, "close");
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
-  child.stdin.write(env.POSTGRES_PASSWORD + "\n");
-  delete env.POSTGRES_PASSWORD;
+  child.stdin.write(token + "\n");
   const session = (id) => async (sql, params = []) => {
     child.stdin.write(JSON.stringify([id, sql, params]) + "\n");
     const line = await lines.next();
@@ -196,6 +196,8 @@ test("CX-020 PostgreSQL snapshot", { skip: !enabled, timeout: 105000 }, async (t
   assert.equal(statements.length, 8);
   assert.equal(await readCurrentCreativeReferences(owner), null);
   console.log("Verified pushed checkout and pinned migration blob and SHA-256");
+  const token = env.POSTGRES_PASSWORD;
+  delete env.POSTGRES_PASSWORD;
   await withSessions(async (read, write) => {
     const reader = await verifyDatabase(read);
     const writer = await verifyDatabase(write);
@@ -260,5 +262,14 @@ test("CX-020 PostgreSQL snapshot", { skip: !enabled, timeout: 105000 }, async (t
       await seed(write, "boundary", "overflow", 1);
       await check(read, "boundary", [], 101);
     });
-  });
+
+    if (persistence) {
+      // A second bridge lets a blocked backend wait while the holder
+      // independently observes the lock and commits.
+      const { testPersistence } = await import("./cx-022-reference-integration.mjs");
+      await withSessions(async (rival) => {
+        await testPersistence(t, { read, write, rival, seed, check, until });
+      }, token);
+    }
+  }, token);
 });

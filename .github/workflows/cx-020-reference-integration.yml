@@ -1,14 +1,14 @@
 name: CX-020 reference integration
 on:
   push:
-    branches: [feature/cx-020-actions-reference-integration]
+    branches: [feature/cx-020-actions-reference-integration, feature/cx-022-reference-decision-persistence]
 
 permissions:
   contents: read
 
 jobs:
   snapshot:
-    if: github.repository == 'tayken05/cloud-engineering-agent' && github.ref == 'refs/heads/feature/cx-020-actions-reference-integration'
+    if: github.repository == 'tayken05/cloud-engineering-agent' && (github.ref == 'refs/heads/feature/cx-020-actions-reference-integration' || github.ref == 'refs/heads/feature/cx-022-reference-decision-persistence')
     runs-on: ubuntu-24.04
     timeout-minutes: 12
     steps:
