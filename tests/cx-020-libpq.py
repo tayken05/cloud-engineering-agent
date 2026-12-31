@@ -9,7 +9,8 @@ if (__name__ != "__main__" or sys.platform != "linux" or os.getenv("CX020_BRIDGE
         or os.getenv("RUNNER_ENVIRONMENT") != "github-hosted"
         or os.getenv("GITHUB_REPOSITORY") != "tayken05/cloud-engineering-agent"
         or os.getenv("GITHUB_REF") not in ("refs/heads/feature/cx-020-actions-reference-integration",
-                                           "refs/heads/feature/cx-022-reference-decision-persistence")
+                                           "refs/heads/feature/cx-022-reference-decision-persistence",
+                                           "refs/heads/feature/cx-023-reference-decision-reconciliation")
         or os.getenv("CX020_ENDPOINT") != "127.0.0.1:55432"):
     sys.exit(1)
 
