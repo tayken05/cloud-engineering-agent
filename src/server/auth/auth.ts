@@ -1,6 +1,6 @@
 import "server-only";
 
-import { createNeonAuth, type NeonAuth } from "@neondatabase/auth/next/server";
+import { createNeonAuth, type NeonAuth } from "@neon/auth/next/server";
 
 import { readNeonAuthConfig } from "./config";
 
