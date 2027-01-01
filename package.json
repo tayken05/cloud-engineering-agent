@@ -59,7 +59,7 @@
     "db:migrate:production": "node scripts/production-migration.mjs"
   },
   "dependencies": {
-    "@neondatabase/auth": "0.6.0-beta",
+    "@neon/auth": "0.10.1",
     "@neondatabase/serverless": "1.2.0",
     "@vercel/blob": "2.8.2",
     "drizzle-orm": "0.45.4",
