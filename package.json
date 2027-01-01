@@ -63,7 +63,7 @@
     "@neondatabase/serverless": "1.2.0",
     "@vercel/blob": "2.8.2",
     "drizzle-orm": "0.45.4",
-    "fast-xml-parser": "5.11.2",
+    "fast-xml-parser": "5.12.2",
     "next": "16.5.3",
     "openai": "7.34.0",
     "react": "19.3.0",
